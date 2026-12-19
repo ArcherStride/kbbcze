@@ -1,0 +1,942 @@
+import { randomUUID } from "node:crypto";
+import { taipeiInstant } from "../lib/time/timezone.ts";
+import type { Locator, Page } from "playwright";
+import { z } from "zod";
+import {
+  admitCtbcDomesticDepositCaptureEvidence,
+  admitCtbcDomesticDepositFinancialCapture,
+  CTBC_DOMESTIC_DEPOSIT_EVIDENCE_VERSION,
+  deriveCtbcDomesticDepositAccountNumberEvidence,
+  type CtbcDomesticDepositCaptureEvidence,
+  type CtbcDomesticDepositValidatedEvidence,
+} from "../ledger/canonical/ctbc-domestic-deposit-admission.ts";
+import {
+  CTBC_HUMAN_ATTESTED_V1_MANIFEST,
+} from "../ledger/canonical/ctbc-human-attestation-contract.ts";
+import { CURRENT_DEPOSIT_BALANCE_ROUTE_CONTRACTS } from "../ledger/canonical/current-deposit-route-contracts.ts";
+import {
+  ctbcCurrentBalanceSnapshot,
+  readCtbcCurrentDepositBalanceResponse,
+  type CtbcCurrentDepositResponse,
+  type ExistingCtbcFinancialCapture,
+} from "./ctbc-current-deposit-balances.ts";
+import type { WorkflowContext, WorkflowContextWith } from "../lib/automation/workflow-executor.ts";
+import type {
+  ProductCollectionHandle,
+  ProductCollectionSummary,
+} from "../lib/automation/product-collection.ts";
+import { productRunResult, type WorkflowRunResult } from "../lib/automation/workflow-run-result.ts";
+import { CTBC_CREDENTIAL_FIELDS, CTBC_PRODUCTS, CTBC_SOURCE } from "../lib/automation/server/sources/ctbc.ts";
+import type { VerifiedRunInput, VerifiedWorkflowEntry } from "../lib/automation/server/verified-entry.ts";
+import { SourceUnavailableError } from "../lib/automation/source-access.ts";
+import { frameScope, type FrameScope } from "./frame-scope.ts";
+import type { ProviderResponseDeclaration } from "./provider-response.ts";
+import type { ProviderResponseReader } from "./provider-response-reader.ts";
+import { signIn, type FormPlan } from "./sign-in.ts";
+import { admitDeposit, stageCanonicalDeposits, type DepositAdmission } from "./canonical-deposit-staging.ts";
+import { collapseSourceWhitespace } from "../lib/automation/source-text.ts";
+
+const LOGIN_URL = "https://www.ctbcbank.com/twrbc/twrbc-general/ot001/010";
+const DOMESTIC_DETAILS_URL =
+  "https://www.ctbcbank.com/twrbc/twrbc-deposit/qu002/010";
+const NO_DATA_CODE = "9201";
+
+/** Statement and current-balance POSTs share CTBC's one ebmwResource endpoint. */
+const CTBC_EBMW_RESOURCE = CURRENT_DEPOSIT_BALANCE_ROUTE_CONTRACTS["ctbc/domestic-deposit/current-balance-v1"];
+
+/** The page's own ebmwResource POSTs; the page builds their query, so any is allowed. */
+const CTBC_DEPOSIT_STATEMENT_RESPONSE: ProviderResponseDeclaration<"optional"> = {
+  label: "CTBC deposit statement",
+  host: CTBC_EBMW_RESOURCE.endpointHost,
+  endpoints: [{
+    path: CTBC_EBMW_RESOURCE.endpointPath,
+    method: "POST",
+    contentType: /^application\/json(?:\s*;|$)/iu,
+    search: /^(?:\?.*)?$/su,
+  }],
+  cacheControl: [],
+  providerDate: "optional",
+};
+
+const dateSchema = z.string().regex(/^\d{4}\/\d{2}\/\d{2}$/);
+
+const ctbcInputSchema = z.object({
+  startDate: dateSchema.optional(),
+  endDate: dateSchema.optional(),
+  accountFilters: z.array(z.string()).optional(),
+});
+
+type CtbcVerifiedInput = VerifiedRunInput<typeof CTBC_CREDENTIAL_FIELDS, typeof CTBC_PRODUCTS>;
+type CtbcCredentials = CtbcVerifiedInput["credentials"];
+export type CtbcStatementsInput = CtbcVerifiedInput & z.infer<typeof ctbcInputSchema>;
+
+/** One deposit product run: read the source, then build and stage from it. */
+export type CtbcDepositRunner = (
+  page: Page,
+  input: CtbcStatementsInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+) => Promise<ProductCollectionSummary>;
+
+/** Observe the current-summary response; the snapshot module decodes and parses it. */
+export type CtbcReadCurrentDepositBalanceResponse = () => Promise<CtbcCurrentDepositResponse>;
+
+type CtbcResourceResponse<T> = {
+  code?: string;
+  message?: string;
+  msg?: string;
+  rsData?: T | null;
+};
+
+type CtbcAccount = {
+  accountId: string;
+  label: string;
+  nickname?: string;
+  optionIndex?: number;
+};
+
+type CtbcRawAccount = {
+  accountId?: string;
+  accountNickName?: string;
+  accountType?: string;
+  acctType?: string;
+};
+
+type CtbcDateRange = {
+  firstDateYYYYMMDD?: string;
+  lastDateYYYYMMDD?: string;
+  currMonthYYYYMM?: string;
+};
+
+type CtbcBootstrapData = {
+  accountId?: string;
+  accountInfoList?: CtbcRawAccount[];
+  dateRanges?: CtbcDateRange[];
+};
+
+export type CtbcDetailRow = {
+  actDtFull?: string;
+  trnDtFull?: string;
+  actDtTm?: string;
+  sortActDtTm?: string;
+  memo1?: string;
+  memo2?: string;
+  passBookMemo?: string;
+  dbAmt?: string;
+  dbAmtDisplay?: string;
+  crAmt?: string;
+  crAmtDisplay?: string;
+  balanceAmt?: string;
+};
+
+type CtbcDetailData = {
+  detailList?: CtbcDetailRow[];
+  nextKey?: string;
+};
+
+type CtbcResourceCapture<T> = {
+  body: CtbcResourceResponse<T>;
+};
+
+export type CtbcResponseShapeEvidence = {
+  hasRsData: boolean;
+  rsDataKind: "object" | "null" | "other";
+  hasDetailList: boolean;
+  detailListIsArray: boolean;
+  detailListRowCount: number | null;
+  nextKeyPresent: boolean;
+};
+
+export type CtbcObservedRangeResponse = {
+  rangeOrdinal: number;
+  startDate: string;
+  endDate: string;
+  code: "0000" | "9201";
+  nextKey: string | null;
+  terminal: boolean;
+  rows: CtbcStatementRow[];
+  responseShape: CtbcResponseShapeEvidence;
+};
+
+export type CtbcObservedAccountCapture = {
+  accountId: string;
+  queryPeriods: string[];
+  expectedRangeCount: number;
+  responses: CtbcObservedRangeResponse[];
+};
+
+/** What the domestic-details page returned for every selected account. */
+export type CtbcDepositSourceSnapshot = {
+  output: Readonly<{ count: number; rowCount: number }>;
+  captures: CtbcObservedAccountCapture[];
+};
+
+export type CtbcStatementRow = {
+  accountingDate: string;
+  transactionDate: string;
+  values: string[];
+};
+
+function digitsOnly(value: string): string {
+  return value.replace(/\D/g, "");
+}
+
+function amountText(
+  displayValue: string | undefined,
+  rawValue: string | undefined,
+) {
+  return collapseSourceWhitespace(displayValue) || collapseSourceWhitespace(rawValue);
+}
+
+function slashDate(value: string | undefined): string {
+  const clean = collapseSourceWhitespace(value);
+  if (/^\d{4}\/\d{2}\/\d{2}$/.test(clean)) return clean;
+  if (/^\d{8}$/.test(clean)) {
+    return `${clean.slice(0, 4)}/${clean.slice(4, 6)}/${clean.slice(6, 8)}`;
+  }
+  return clean;
+}
+
+function dateKey(value: string): string {
+  return digitsOnly(value).slice(0, 8);
+}
+
+function timeFromDetail(detail: CtbcDetailRow): string {
+  const actDtTm = collapseSourceWhitespace(detail.actDtTm);
+  const dotted = actDtTm.match(/\d{4}-\d{2}-\d{2}-(\d{2})\.(\d{2})\.(\d{2})/);
+  if (dotted) return `${dotted[1]}:${dotted[2]}:${dotted[3]}`;
+
+  const sortActDtTm = collapseSourceWhitespace(detail.sortActDtTm);
+  const clock = sortActDtTm.match(/\b(\d{2}:\d{2}:\d{2})\b/);
+  return clock?.[1] ?? "";
+}
+
+function noteForDetail(detail: CtbcDetailRow): string {
+  const parts = [
+    collapseSourceWhitespace(detail.passBookMemo),
+    collapseSourceWhitespace(detail.memo2),
+  ].filter(Boolean);
+  return [...new Set(parts)].join(" ");
+}
+
+export function ctbcDetailRowsToStatementRows(
+  details: CtbcDetailRow[],
+): CtbcStatementRow[] {
+  return details.map((detail) => {
+    const accountingDate = slashDate(detail.actDtFull);
+    const transactionDate = slashDate(detail.trnDtFull);
+    const row = [
+      accountingDate,
+      transactionDate,
+      timeFromDetail(detail),
+      collapseSourceWhitespace(detail.memo1),
+      amountText(detail.dbAmtDisplay, detail.dbAmt),
+      amountText(detail.crAmtDisplay, detail.crAmt),
+      collapseSourceWhitespace(detail.balanceAmt),
+      noteForDetail(detail),
+    ];
+
+    return {
+      accountingDate,
+      transactionDate,
+      values: row,
+    };
+  });
+}
+
+function rowWithinDateRange(
+  row: CtbcStatementRow,
+  input: CtbcStatementsInput,
+): boolean {
+  const key = dateKey(row.accountingDate || row.transactionDate);
+  if (!key) return true;
+  if (input.startDate && key < dateKey(input.startDate)) return false;
+  if (input.endDate && key > dateKey(input.endDate)) return false;
+  return true;
+}
+
+async function isSignedIn(scope: FrameScope): Promise<boolean> {
+  return await scope.race(scope.page
+    .locator("#btnHeaderLogout")
+    .isVisible()
+    .catch(() => false));
+}
+
+async function waitForLoginForm(scope: FrameScope, initialHttpStatus?: number): Promise<void> {
+  const { page } = scope;
+  const firstField = page.locator("form input[type=text]").first();
+  const unavailable = page.getByText(/系統忙碌中，請稍後再試/u).first();
+  const startedAt = Date.now();
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
+    scope.signal.throwIfAborted();
+    if (await scope.race(unavailable.isVisible().catch(() => false))) {
+      throw new SourceUnavailableError();
+    }
+    if (await scope.race(firstField.isVisible().catch(() => false))) break;
+    if (initialHttpStatus === 202 && Date.now() - startedAt >= 1_000) {
+      throw new SourceUnavailableError();
+    }
+    await scope.pause(200);
+  }
+  await scope.withSignal((signal) => firstField.waitFor({
+    state: "visible",
+    timeout: Math.max(1, deadline - Date.now()),
+    signal,
+  }));
+  await scope.withSignal((signal) => page.locator("form input[type=password]").nth(1).waitFor({
+    state: "visible",
+    timeout: 60_000,
+    signal,
+  }));
+  await scope.withSignal((signal) => page.getByRole("button", { name: "登入" }).waitFor({
+    state: "visible",
+    timeout: 60_000,
+    signal,
+  }));
+  await scope.pause(1_000);
+}
+
+async function openCtbcLoginForm(scope: FrameScope): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await scope.withSignal((signal) =>
+      scope.page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", signal }));
+    try {
+      await waitForLoginForm(scope, response?.status());
+      return;
+    } catch (error) {
+      if (!(error instanceof SourceUnavailableError) || attempt === 2) throw error;
+      await scope.pause(1_000);
+    }
+  }
+}
+
+async function handleCtbcPasswordReminder(scope: FrameScope): Promise<boolean> {
+  const { page } = scope;
+  const reminder = page.getByText("密碼變更提醒", { exact: true });
+  if (!await scope.race(reminder.isVisible().catch(() => false))) return false;
+  await scope.withSignal((signal) => page.getByText("下次再提醒", { exact: true }).click({ signal }));
+  await scope.pause(1_000);
+  return true;
+}
+
+async function fillCtbcLoginForm(scope: FrameScope, credentials: CtbcCredentials): Promise<void> {
+  await openCtbcLoginForm(scope);
+  const { page } = scope;
+  await scope.withSignal((signal) =>
+    page.locator("form input[type=text]").first().fill(credentials.ctbc_user_id, { signal }));
+  const passwordFields = page.locator("form input[type=password]");
+  await scope.withSignal((signal) => passwordFields.nth(0).fill(credentials.ctbc_account, { signal }));
+  await scope.withSignal((signal) => passwordFields.nth(1).fill(credentials.ctbc_password, { signal }));
+}
+
+export function ctbcSignInPlan(credentials: CtbcCredentials): FormPlan {
+  return {
+    signedIn: isSignedIn,
+    fill: (scope) => fillCtbcLoginForm(scope, credentials),
+    submit: (scope) => scope.withSignal((signal) => scope.page.getByRole("button", { name: "登入" }).click({ signal })),
+    prompts: handleCtbcPasswordReminder,
+    dialogs: "accept-for-page",
+    session: { none: "needs live verification" },
+    timeoutMs: 180_000,
+  };
+}
+
+function requireCtbcOk<T>(
+  response: CtbcResourceResponse<T>,
+  resource: string,
+): void {
+  if (response.code === "0000") return;
+  const code = response.code ?? "unknown";
+  throw new Error(`CTBC resource ${resource} returned ${code}.`);
+}
+
+/** How the read half reads each provider reply: through the product's reader, failing inside its `validate`. */
+type CtbcReplyCheck = Readonly<{
+  reader: ProviderResponseReader;
+  validate: ProductCollectionHandle["validate"];
+}>;
+
+/**
+ * Read the next reply to `resource` that `trigger` causes. Every resource
+ * shares one endpoint, so only the request body tells them apart; a page
+ * that fires several at once arms the others with a trigger that does
+ * nothing before the one that acts.
+ */
+async function nextCtbcResource<T>(
+  scope: FrameScope,
+  resource: string,
+  options: Readonly<{ allowNoData?: boolean; reply: CtbcReplyCheck; trigger: () => Promise<unknown> }>,
+): Promise<CtbcResourceCapture<T>> {
+  const { evidence } = await options.reply.reader.capture(scope, CTBC_DEPOSIT_STATEMENT_RESPONSE, {
+    evidence: "json",
+    request: (request) => (request.postData ?? "").includes(`"resource":"${resource}"`),
+    timeoutMs: 60_000,
+    trigger: options.trigger,
+  });
+  const body = await options.reply.validate(() => {
+    const { value } = evidence;
+    if (!value || typeof value !== "object" || Array.isArray(value))
+      throw new Error("CTBC provider response shape is invalid.");
+    return value as CtbcResourceResponse<T>;
+  });
+  // A provider error code is the source refusing the read, not a malformed reply.
+  if (!(body.code === NO_DATA_CODE && options.allowNoData)) {
+    requireCtbcOk(body, resource);
+  }
+  return { body };
+}
+
+function detailsFromCapture(capture: CtbcResourceCapture<CtbcDetailData>) {
+  if (capture.body.code === NO_DATA_CODE) return [];
+  if (
+    !capture.body.rsData ||
+    typeof capture.body.rsData !== "object" ||
+    !Array.isArray(capture.body.rsData.detailList)
+  )
+    throw new Error(
+      "CTBC successful detail response lacks an explicit detailList array.",
+    );
+  return capture.body.rsData.detailList;
+}
+
+export function ctbcResponseShape(
+  body: CtbcResourceResponse<CtbcDetailData>,
+): CtbcResponseShapeEvidence {
+  const hasRsData = Object.prototype.hasOwnProperty.call(body, "rsData");
+  const rsData = body.rsData;
+  const rsDataKind =
+    rsData === null
+      ? ("null" as const)
+      : rsData && typeof rsData === "object" && !Array.isArray(rsData)
+        ? ("object" as const)
+        : ("other" as const);
+  const hasDetailList =
+    rsDataKind === "object" &&
+    Object.prototype.hasOwnProperty.call(rsData, "detailList");
+  const detailListIsArray = Array.isArray(rsData?.detailList);
+  return {
+    hasRsData,
+    rsDataKind,
+    hasDetailList,
+    detailListIsArray,
+    detailListRowCount: detailListIsArray ? rsData.detailList!.length : null,
+    nextKeyPresent:
+      typeof rsData?.nextKey === "string" && rsData.nextKey.trim().length > 0,
+  };
+}
+
+/** The bootstrap and first-month replies one page action fires together; the details read is armed first. */
+async function bootstrapAndInitialDetails(
+  scope: FrameScope,
+  reply: CtbcReplyCheck,
+  trigger: () => Promise<unknown>,
+): Promise<readonly [CtbcResourceCapture<CtbcBootstrapData>, CtbcResourceCapture<CtbcDetailData>]> {
+  const initialDetailsPromise = nextCtbcResource<CtbcDetailData>(
+    scope,
+    "/twrbc-deposit/qu002/011",
+    { allowNoData: true, reply, trigger: async () => undefined },
+  );
+  const bootstrapPromise = nextCtbcResource<CtbcBootstrapData>(
+    scope,
+    "/twrbc-deposit/qu002/010",
+    { reply, trigger },
+  );
+  return await Promise.all([bootstrapPromise, initialDetailsPromise]);
+}
+
+async function openDomesticDetailsPage(
+  scope: FrameScope,
+  reply: CtbcReplyCheck,
+) {
+  const [bootstrap, initialDetails] = await bootstrapAndInitialDetails(scope, reply, () =>
+    scope.withSignal((signal) => scope.page.goto(DOMESTIC_DETAILS_URL, { waitUntil: "domcontentloaded", signal })));
+  return {
+    data: bootstrap.body.rsData ?? {},
+    initialCapture: initialDetails,
+  };
+}
+
+function detailAccountDropdown(page: Page): Locator {
+  return page.locator("div.btn.dropdown-toggle").first();
+}
+
+function detailAccountOptions(page: Page): Locator {
+  return page.locator("a.dropdown-item").filter({ hasText: "帳戶餘額" });
+}
+
+function accountFromOptionText(
+  text: string,
+  optionIndex: number,
+): CtbcAccount | null {
+  const accountId = text.match(/\d{10,16}/)?.[0] ?? "";
+  if (!accountId) return null;
+  return {
+    accountId,
+    optionIndex,
+    label: `新臺幣-${accountId}`,
+  };
+}
+
+async function readDetailAccountOptions(
+  scope: FrameScope,
+  fallbackAccounts: CtbcAccount[],
+): Promise<CtbcAccount[]> {
+  const { page } = scope;
+  const dropdown = detailAccountDropdown(page);
+  if (!(await scope.race(dropdown.isVisible().catch(() => false)))) {
+    return resolveCtbcAccountScope([], fallbackAccounts);
+  }
+  await scope.withSignal((signal) => dropdown.click({ signal }));
+  const optionVisible = await scope.withSignal((signal) => detailAccountOptions(page)
+    .first()
+    .waitFor({ state: "visible", timeout: 10_000, signal }))
+    .then(() => true, () => {
+      scope.signal.throwIfAborted();
+      return false;
+    });
+  if (!optionVisible) {
+    await scope.race(page.keyboard.press("Escape").catch(() => undefined));
+    return resolveCtbcAccountScope([], fallbackAccounts);
+  }
+
+  const count = await scope.race(detailAccountOptions(page).count());
+  const accounts: CtbcAccount[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const text = collapseSourceWhitespace(
+      await scope.withSignal((signal) => detailAccountOptions(page).nth(index).textContent({ signal })),
+    );
+    const account = accountFromOptionText(text, index);
+    if (account) accounts.push(account);
+  }
+  await scope.race(page.keyboard.press("Escape"));
+
+  return resolveCtbcAccountScope(accounts, fallbackAccounts);
+}
+
+export function resolveCtbcAccountScope(
+  uiAccounts: CtbcAccount[],
+  fallbackAccounts: CtbcAccount[],
+): CtbcAccount[] {
+  if (uiAccounts.length > 0) return uiAccounts;
+  if (fallbackAccounts.length <= 1) return fallbackAccounts;
+  throw new Error(
+    "CTBC account selector did not expose stable options for every account.",
+  );
+}
+
+async function selectDetailAccount(
+  scope: FrameScope,
+  account: CtbcAccount,
+  reply: CtbcReplyCheck,
+) {
+  if (account.optionIndex === undefined) {
+    throw new Error(`No CTBC page option index for ${account.label}.`);
+  }
+
+  await scope.withSignal((signal) => detailAccountDropdown(scope.page).click({ signal }));
+  const option = detailAccountOptions(scope.page).nth(account.optionIndex);
+  await scope.withSignal((signal) => option.waitFor({ state: "visible", timeout: 60_000, signal }));
+
+  const [bootstrap, initialDetails] = await bootstrapAndInitialDetails(scope, reply, () =>
+    scope.withSignal((signal) => option.click({ signal })));
+
+  return {
+    data: bootstrap.body.rsData ?? {},
+    initialCapture: initialDetails,
+  };
+}
+
+function accountFromRaw(raw: CtbcRawAccount): CtbcAccount | null {
+  const accountId = collapseSourceWhitespace(raw.accountId);
+  if (!accountId) return null;
+  const nickname = collapseSourceWhitespace(raw.accountNickName);
+  return {
+    accountId,
+    nickname,
+    label: nickname ? `新臺幣-${accountId} ${nickname}` : `新臺幣-${accountId}`,
+  };
+}
+
+function accountsFromBootstrap(data: CtbcBootstrapData): CtbcAccount[] {
+  const accounts = (data.accountInfoList ?? [])
+    .map(accountFromRaw)
+    .filter((account): account is CtbcAccount => account !== null);
+  if (accounts.length === 0 && collapseSourceWhitespace(data.accountId)) {
+    accounts.push({
+      accountId: collapseSourceWhitespace(data.accountId),
+      label: `新臺幣-${collapseSourceWhitespace(data.accountId)}`,
+    });
+  }
+
+  return [
+    ...new Map(
+      accounts.map((account) => [account.accountId, account]),
+    ).values(),
+  ];
+}
+
+function filterAccounts(
+  accounts: CtbcAccount[],
+  filters: string[] | undefined,
+): CtbcAccount[] {
+  const cleanFilters = filters?.map(collapseSourceWhitespace).filter(Boolean) ?? [];
+  if (cleanFilters.length === 0) return accounts;
+  return accounts.filter((account) =>
+    cleanFilters.some((filter) =>
+      `${account.label} ${account.accountId}`.includes(filter),
+    ),
+  );
+}
+
+function queryPeriodForDateRange(dateRange: CtbcDateRange): string {
+  const startDate = slashDate(dateRange.firstDateYYYYMMDD);
+  const endDate = slashDate(dateRange.lastDateYYYYMMDD);
+  if (startDate && endDate) return `${startDate}~${endDate}`;
+  return collapseSourceWhitespace(dateRange.currMonthYYYYMM);
+}
+
+function queryPeriodsForBootstrap(
+  bootstrap: CtbcBootstrapData,
+  input: CtbcStatementsInput,
+): string[] {
+  if (input.startDate || input.endDate) {
+    return [`${input.startDate ?? ""}~${input.endDate ?? ""}`];
+  }
+
+  return (bootstrap.dateRanges ?? [])
+    .map(queryPeriodForDateRange)
+    .filter(Boolean);
+}
+
+function monthTabs(page: Page): Locator {
+  return page.locator("a.nav-link").filter({ hasText: /\d{4}\/\d{2}/ });
+}
+
+async function captureVisibleMonthDetails(
+  scope: FrameScope,
+  initialCapture: CtbcResourceCapture<CtbcDetailData>,
+  reply: CtbcReplyCheck,
+): Promise<Array<CtbcResourceCapture<CtbcDetailData>>> {
+  const tabs = monthTabs(scope.page);
+  await scope.withSignal((signal) => tabs.first().waitFor({ state: "visible", timeout: 60_000, signal }));
+  const captures = [initialCapture];
+  await reply.validate(() => detailsFromCapture(initialCapture));
+
+  const count = await scope.race(tabs.count());
+  for (let index = 1; index < count; index += 1) {
+    scope.signal.throwIfAborted();
+    const capture = await nextCtbcResource<CtbcDetailData>(
+      scope,
+      "/twrbc-deposit/qu002/011",
+      { allowNoData: true, reply, trigger: () => scope.withSignal((signal) => tabs.nth(index).click({ signal })) },
+    );
+    await reply.validate(() => detailsFromCapture(capture));
+    captures.push(capture);
+  }
+
+  return captures;
+}
+
+async function accountRowsFromCurrentPage(
+  scope: FrameScope,
+  account: CtbcAccount,
+  bootstrap: CtbcBootstrapData,
+  initialCapture: CtbcResourceCapture<CtbcDetailData>,
+  input: CtbcStatementsInput,
+  reply: CtbcReplyCheck,
+): Promise<{
+  queryPeriods: string[];
+  rows: CtbcStatementRow[];
+  responses: CtbcObservedRangeResponse[];
+}> {
+  const captures = await captureVisibleMonthDetails(scope, initialCapture, reply);
+  const ranges = bootstrap.dateRanges ?? [];
+  const queryPeriods = queryPeriodsForBootstrap(bootstrap, input);
+  const responses = await reply.validate(() => captures.map((capture, rangeOrdinal) => {
+    const code = capture.body.code === NO_DATA_CODE ? NO_DATA_CODE : "0000";
+    const nextKey = collapseSourceWhitespace(capture.body.rsData?.nextKey) || null;
+    const range = ranges[rangeOrdinal];
+    return {
+      rangeOrdinal,
+      startDate: slashDate(range?.firstDateYYYYMMDD),
+      endDate: slashDate(range?.lastDateYYYYMMDD),
+      code,
+      nextKey,
+      terminal: nextKey === null,
+      rows: ctbcDetailRowsToStatementRows(detailsFromCapture(capture)),
+      responseShape: ctbcResponseShape(capture.body),
+    } satisfies CtbcObservedRangeResponse;
+  }));
+  const rows = responses
+    .flatMap((response) => response.rows)
+    .filter((row) => rowWithinDateRange(row, input));
+  return {
+    queryPeriods,
+    rows,
+    responses,
+  };
+}
+
+/** Read every selected account's month responses from the domestic-details page (ADR 0065). */
+export async function readCtbcDepositSource(
+  page: Page,
+  input: CtbcStatementsInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+): Promise<CtbcDepositSourceSnapshot> {
+  const scope = frameScope(page, context.signal);
+  const reply: CtbcReplyCheck = {
+    reader: product.reader,
+    validate: product.validate,
+  };
+  const opened = await openDomesticDetailsPage(scope, reply);
+  const allAccounts = await readDetailAccountOptions(
+    scope,
+    accountsFromBootstrap(opened.data),
+  );
+  const accounts = filterAccounts(allAccounts, input.accountFilters);
+
+  if (accounts.length === 0) {
+    return {
+      output: { count: 0, rowCount: 0 },
+      captures: [],
+    };
+  }
+
+  const captures: CtbcObservedAccountCapture[] = [];
+  let currentOptionIndex = 0;
+  let rowCount = 0;
+  for (const account of accounts) {
+    context.signal.throwIfAborted();
+    let bootstrap = opened.data;
+    let initialCapture = opened.initialCapture;
+
+    if (
+      account.optionIndex !== undefined &&
+      account.optionIndex !== currentOptionIndex
+    ) {
+      const selected = await selectDetailAccount(
+        scope,
+        account,
+        reply,
+      );
+      bootstrap = selected.data;
+      initialCapture = selected.initialCapture;
+      currentOptionIndex = account.optionIndex;
+    }
+
+    const { queryPeriods, rows, responses } = await accountRowsFromCurrentPage(
+      scope,
+      account,
+      bootstrap,
+      initialCapture,
+      input,
+      reply,
+    );
+    rowCount += rows.length;
+    captures.push({
+      accountId: account.accountId,
+      queryPeriods,
+      expectedRangeCount: bootstrap.dateRanges?.length ?? 0,
+      responses,
+    });
+    await context.event("collection", "advanced", "account-collected", {
+      completed: captures.length,
+      total: accounts.length,
+    });
+  }
+
+  return {
+    output: {
+      count: accounts.length,
+      rowCount,
+    },
+    captures,
+  };
+}
+
+function buildCtbcCapture(
+  observed: CtbcObservedAccountCapture,
+  observedAt: string,
+): CtbcDomesticDepositCaptureEvidence {
+  const starts = observed.responses
+    .map((response) => response.startDate)
+    .sort();
+  const ends = observed.responses.map((response) => response.endDate).sort();
+  const accountNumber = deriveCtbcDomesticDepositAccountNumberEvidence(
+    observed.accountId,
+  );
+  return {
+    evidenceVersion: CTBC_DOMESTIC_DEPOSIT_EVIDENCE_VERSION,
+    source: "ctbc",
+    product: "domestic-deposit",
+    providerGuaranteed: false,
+    observedAt,
+    account: {
+      accountId: observed.accountId,
+      ...(accountNumber ? { accountNumber } : {}),
+    },
+    queryRange: {
+      startDate: starts[0] ?? "",
+      endDate: ends.at(-1) ?? "",
+    },
+    responses: observed.responses.map((response) => ({
+      rangeOrdinal: response.rangeOrdinal,
+      startDate: response.startDate,
+      endDate: response.endDate,
+      code: response.code,
+      nextKey: response.nextKey,
+      terminal: response.terminal,
+      responseShape: response.responseShape,
+      rows: response.rows.map((row, rowOrdinal) => ({
+        rowOrdinal,
+        values: row.values,
+      })),
+    })),
+    provenance: {
+      source: "ctbc-ebmw-qu002-011-natural-response",
+      rangeInventorySource: "ctbc-ebmw-qu002-010-dateRanges",
+      expectedRangeCount: observed.expectedRangeCount,
+      responseBodyRetained: false,
+      authority: "personal-main",
+    },
+  };
+}
+
+/**
+ * Build and stage domestic-deposit items from a read snapshot. Source admission
+ * completes before any item is staged, and current balances are read only when
+ * at least one capture was admitted as financial data.
+ */
+export async function stageCtbcDeposit(
+  snapshot: CtbcDepositSourceSnapshot,
+  _input: CtbcStatementsInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+  readCurrentBalanceResponse: CtbcReadCurrentDepositBalanceResponse,
+): Promise<ProductCollectionSummary> {
+  context.signal.throwIfAborted();
+  await product.validate(() => {
+    if (snapshot.captures.length === 0 ||
+      snapshot.output.count !== snapshot.captures.length)
+      throw new Error("CTBC source has no complete selected account capture.");
+  });
+  await product.event("validation", "started", "source-validation-started", {
+    completed: 0,
+    total: snapshot.captures.length,
+  });
+  const observedAt = taipeiInstant(context.now());
+  const validatedCaptures: CtbcDomesticDepositValidatedEvidence[] = [];
+  for (const observed of snapshot.captures) {
+    context.signal.throwIfAborted();
+    validatedCaptures.push(await product.validate(() => {
+      const admission = admitCtbcDomesticDepositCaptureEvidence(
+        buildCtbcCapture(observed, observedAt),
+      );
+      if (admission.status !== "admissible" || !admission.capture) {
+        throw new Error(
+          `CTBC domestic deposit source admission blocked: ${admission.diagnostics.join(", ")}`,
+        );
+      }
+      return admission.capture;
+    }));
+  }
+
+  const admissions: DepositAdmission<ExistingCtbcFinancialCapture>[] = [];
+  await product.event("validation", "started", "canonical-admission-started", {
+    completed: 0,
+    total: validatedCaptures.length,
+  });
+  for (const capture of validatedCaptures) {
+    context.signal.throwIfAborted();
+    const captureId = `ctbc-${randomUUID()}`;
+    admissions.push(await admitDeposit<ExistingCtbcFinancialCapture>(product, () => {
+      const verdict = admitCtbcDomesticDepositFinancialCapture({
+        capture,
+        captureId: `ctbc-financial-${captureId}`,
+        sourceCaptureId: captureId,
+        humanAttestation: CTBC_HUMAN_ATTESTED_V1_MANIFEST,
+      });
+      return verdict.sourceOnly
+        ? { ...verdict, product: "domestic-deposit" }
+        : { ...verdict, product: "domestic-deposit", balance: verdict.capture };
+    }));
+  }
+  await product.event("validation", "completed", "canonical-admission-completed", {
+    completed: validatedCaptures.length,
+    total: validatedCaptures.length,
+  });
+  context.signal.throwIfAborted();
+  await stageCanonicalDeposits(product, admissions, {
+    snapshot: ctbcCurrentBalanceSnapshot,
+    acquire: readCurrentBalanceResponse,
+  });
+  return {
+    sourceCaptureCount: validatedCaptures.length,
+    rowCount: snapshot.output.rowCount,
+  };
+}
+
+/** Collect domestic-deposit items for the App-owned financial commit. */
+export const runCtbcDeposit: CtbcDepositRunner = async (page, input, context, product) => {
+  const snapshot = await readCtbcDepositSource(page, input, context, product);
+  return await stageCtbcDeposit(
+    snapshot,
+    input,
+    context,
+    product,
+    () => readCtbcCurrentDepositBalanceResponse(
+      page,
+      context.signal,
+      product.reader,
+    ),
+  );
+};
+
+export type CtbcWorkflowDependencies = Readonly<{ collectDeposit?: CtbcDepositRunner }>;
+
+export type CtbcWorkflowEntry = VerifiedWorkflowEntry<
+  "financialCommit" | "products",
+  CtbcStatementsInput,
+  WorkflowRunResult,
+  never,
+  CtbcVerifiedInput
+>;
+
+/** CTBC's entry with its deposit runner replaced, for checks that run without a bank page. */
+export function ctbcWorkflowWith(overrides: CtbcWorkflowDependencies): CtbcWorkflowEntry {
+  return {
+    parseInput(verified, raw) {
+      const parsed = ctbcInputSchema.safeParse(raw);
+      if (!parsed.success) throw new Error("CTBC workflow input is invalid.");
+      return { ...verified, ...parsed.data };
+    },
+    run: (context, input) => runCtbcWorkflow(context, input, overrides),
+  };
+}
+
+/** App-owned CTBC statement provider. Source admission completes before either commit. */
+export const ctbcWorkflow = ctbcWorkflowWith({});
+
+async function runCtbcWorkflow(
+  context: WorkflowContextWith<"financialCommit" | "products">,
+  input: CtbcStatementsInput,
+  overrides: CtbcWorkflowDependencies,
+): Promise<WorkflowRunResult> {
+  const collectDeposit = overrides.collectDeposit ?? runCtbcDeposit;
+
+  return context.browser.withPage(async (page) => {
+    await signIn(context, page, CTBC_SOURCE, ctbcSignInPlan(input.credentials));
+
+    const summary = await context.products.collect({
+      deposit: async (product): Promise<ProductCollectionSummary> => {
+        const productContext: WorkflowContext = { ...context, event: product.event };
+        await productContext.event("decoding", "started", "source-decoding-started");
+        return await collectDeposit(page, input, productContext, product);
+      },
+    });
+
+    return productRunResult(summary);
+  });
+}

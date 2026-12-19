@@ -1,0 +1,936 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { createHash } from "node:crypto";
+import type { Page } from "playwright";
+import { z } from "zod";
+import { withAbort } from "./abort.ts";
+import type { ProviderResponseDeclaration } from "./provider-response.ts";
+import type { ProviderResponseReader } from "./provider-response-reader.ts";
+import type { FrameScope } from "./frame-scope.ts";
+import { signIn, type FormPlan } from "./sign-in.ts";
+import {
+  SINOPAC_CREDENTIAL_FIELDS,
+  SINOPAC_MAX_WINDOW,
+  SINOPAC_PRODUCTS,
+  SINOPAC_SOURCE,
+} from "../lib/automation/server/sources/sinopac.ts";
+import type { VerifiedRunInput, VerifiedWorkflowEntry } from "../lib/automation/server/verified-entry.ts";
+import {
+  collectionWindows,
+  type CalendarDate,
+  type CollectionWindow,
+} from "../lib/automation/collection-period.ts";
+import { SourceUnavailableError } from "../lib/automation/source-access.ts";
+import type { VerificationStage } from "../lib/automation/verification-stage.ts";
+import type { WorkflowContext, WorkflowContextWith } from "../lib/automation/workflow-executor.ts";
+import { productRunResult, type WorkflowRunResult } from "../lib/automation/workflow-run-result.ts";
+import {
+  StatementComponentAbsentError,
+  type ProductCollectionHandle,
+  type ProductCollectionSummary,
+} from "../lib/automation/product-collection.ts";
+import { admitDeposit, stageCanonicalDeposits, type DepositAdmission } from "./canonical-deposit-staging.ts";
+import {
+  admitSinopacStatementCaptureEvidence,
+  deriveSinopacStatementAccountNumberEvidence,
+  SINOPAC_DOMESTIC_DEPOSIT_COLUMN_NAMES,
+  type SinopacStatementCaptureEvidence,
+  type SinopacStatementValidatedCapture,
+} from "../ledger/pglite/sinopac-provider-admission.ts";
+import { buildSinopacDomesticDepositFinancialCaptureForPGlite } from "../ledger/pglite/sinopac-domestic-adapter.ts";
+import { buildSinopacForeignCurrencyFinancialCaptureForPGlite } from "../ledger/pglite/sinopac-provider-admission.ts";
+import {
+  readSinopacCurrentDepositBalanceResponse,
+  sinopacCurrentBalanceSnapshot,
+  type ExistingSinopacFinancialCapture,
+  type SinopacCurrentDepositResponse,
+} from "./sinopac-current-deposit-balances.ts";
+import {
+  SINOPAC_CAPTCHA_IMAGE_SELECTOR,
+  SINOPAC_CAPTCHA_IMAGE_SEMANTIC_ID,
+  SINOPAC_CAPTCHA_INPUT_SELECTOR,
+  SINOPAC_CAPTCHA_INPUT_SEMANTIC_ID,
+} from "../lib/automation/sinopac-captcha.ts";
+import {
+  collectSinopacCreditCards,
+  sinopacCardTransport,
+  type SinopacCardTransport,
+} from "./sinopac-credit-card.ts";
+import { collectSinopacLoans, sinopacLoanTransport, type SinopacLoanTransport } from "./sinopac-loan.ts";
+import {
+  SINOPAC_MMA_ORIGIN,
+  sinopacMmaSite,
+  type SinopacMmaRoute,
+  type SinopacMmaSite,
+} from "./sinopac-mma-site.ts";
+
+const LOGIN_URL = "https://mma.sinopac.com/MemberPortal/Member/MMALogin.aspx";
+const ACCOUNT_ENDPOINT = "/ws/bank/transdetail/ws_debitacct.ashx";
+const TRANSACTION_ENDPOINT = "/ws/bank/transdetail/ws_transdetailMerge.ashx";
+const SINOPAC_JSON = /^application\/json\s*(?:;|$)/iu;
+
+/** The account list the transaction-details page requests as it loads. */
+export const SINOPAC_ACCOUNT_LIST_RESPONSE: ProviderResponseDeclaration<"optional"> = {
+  label: "SinoPac account list",
+  host: "mma.sinopac.com",
+  // No run has recorded the query the page sends, and the source never checked one, so any is allowed.
+  endpoints: [{ path: ACCOUNT_ENDPOINT, method: "POST", contentType: SINOPAC_JSON, search: /^(?:\?.*)?$/su }],
+  cacheControl: [],
+  providerDate: "optional",
+};
+
+/** The ws_transdetailMerge POST; its query is the cache-busting time the workflow appends. */
+export const SINOPAC_TRANSACTION_RESPONSE: ProviderResponseDeclaration<"optional"> = {
+  label: "SinoPac transactions",
+  host: "mma.sinopac.com",
+  endpoints: [{ path: TRANSACTION_ENDPOINT, method: "POST", contentType: SINOPAC_JSON, search: /^\?\d+$/u }],
+  cacheControl: [],
+  providerDate: "optional",
+};
+
+const statementHeaders = [
+  "帳務日期",
+  "交易日期",
+  "交易時間",
+  "摘要",
+  "支出金額",
+  "存入金額",
+  "即時餘額",
+  "附註",
+  "匯率",
+];
+
+const sinopacInputSchema = z.object({
+  accountFilters: z.array(z.string()).default([]),
+  currencyFilters: z.array(z.string()).default([]),
+});
+
+type SinopacVerifiedInput = VerifiedRunInput<typeof SINOPAC_CREDENTIAL_FIELDS, typeof SINOPAC_PRODUCTS>;
+type SinopacCredentials = SinopacVerifiedInput["credentials"];
+
+export type DateRange = {
+  startDate: string;
+  endDate: string;
+};
+
+export type SinopacAccount = {
+  DataText?: string;
+  DataValue?: string;
+  DisplayText?: string;
+};
+
+type SinopacAccountResponse = {
+  Header?: string;
+  Message?: string;
+  SubInfo?: SinopacAccount[];
+};
+
+export type SinopacTransactionResponse = {
+  Header?: string;
+  Message?: string;
+  MaxMonth?: string;
+  RecordCount?: string;
+  SubInfo?: SinopacRawTransactionRow[];
+};
+
+export type SinopacRawTransactionRow = Partial<
+  Record<`DataText${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11}`, string>
+>;
+
+export type SinopacStatementRow = {
+  sortKey: string;
+  values: string[];
+};
+
+export type SinopacWorkflowInput = SinopacVerifiedInput & z.infer<typeof sinopacInputSchema>;
+
+export const SINOPAC_LOGIN_URL = LOGIN_URL;
+
+/** Whether the current browser page is already at SinoPac's sign-in entry. */
+export function sinopacLoginEntryUrl(href: string): boolean {
+  try {
+    const current = new URL(href);
+    const entry = new URL(LOGIN_URL);
+    return (
+      current.origin === entry.origin && current.pathname === entry.pathname
+    );
+  } catch {
+    return false;
+  }
+}
+
+function textFromSinopacHtml(value: string | null | undefined): string {
+  return (value ?? "")
+    .replace(/<br\s*\/?>/gi, " ")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function csvCell(value: string): string {
+  return /[",\n\r]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+function rowsToCsv(rows: string[][]): string {
+  return `${rows.map((row) => row.map(csvCell).join(",")).join("\n")}\n`;
+}
+
+function formatSlashDate(value: string): string {
+  return `${value.slice(0, 4)}/${value.slice(4, 6)}/${value.slice(6, 8)}`;
+}
+
+const isoDate = (value: string): CalendarDate => `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
+
+/** SinoPac's YYYYMMDD request range for one window. */
+function sinopacWindow({ start, end }: CollectionWindow): DateRange {
+  return { startDate: start.replaceAll("-", ""), endDate: end.replaceAll("-", "") };
+}
+
+/**
+ * Splits a range into SinoPac requests, each no wider than the deposit
+ * product declares, newest first and disjoint, so a transaction on a
+ * window boundary is never replayed by SinoPac's inclusive dates.
+ */
+export function sinopacQueryWindows(dateRange: DateRange): DateRange[] {
+  return collectionWindows({
+    start: isoDate(dateRange.startDate),
+    end: isoDate(dateRange.endDate),
+    maxWindow: SINOPAC_MAX_WINDOW,
+  }).map(sinopacWindow);
+}
+
+function splitDateTime(value: string): { date: string; time: string } {
+  const text = textFromSinopacHtml(value);
+  const match = text.match(/^(\d{4}\/\d{2}\/\d{2})(?:\s+(.+))?$/);
+  return {
+    date: match?.[1] ?? text,
+    time: match?.[2] ?? "",
+  };
+}
+
+function amountColumns(value: string | undefined): [string, string] {
+  const amount = textFromSinopacHtml(value).replace(/^\+/, "");
+  if (!amount) return ["", ""];
+  if (amount.startsWith("-")) return [amount.slice(1), ""];
+  return ["", amount];
+}
+
+function compareRowsDesc(
+  left: SinopacStatementRow,
+  right: SinopacStatementRow,
+) {
+  return right.sortKey.localeCompare(left.sortKey);
+}
+
+function sortRows(rows: SinopacStatementRow[]): SinopacStatementRow[] {
+  return [...rows].sort(compareRowsDesc);
+}
+
+export function sinopacApiRowsToStatementRows(
+  rows: SinopacRawTransactionRow[],
+): SinopacStatementRow[] {
+  return rows
+    .filter((row) => textFromSinopacHtml(row.DataText1) || textFromSinopacHtml(row.DataText3))
+    .map((row) => {
+      const transaction = splitDateTime(row.DataText1 ?? "");
+      const [withdrawal, deposit] = amountColumns(row.DataText4);
+      const values = [
+        transaction.date,
+        textFromSinopacHtml(row.DataText2),
+        transaction.time,
+        textFromSinopacHtml(row.DataText3),
+        withdrawal,
+        deposit,
+        textFromSinopacHtml(row.DataText5),
+        textFromSinopacHtml(row.DataText8),
+        textFromSinopacHtml(row.DataText7),
+      ];
+      return {
+        sortKey: `${values[0]} ${values[2]}`,
+        values,
+      };
+    });
+}
+
+export function sinopacStatementRowsToCsv(rows: SinopacStatementRow[]): string {
+  return rowsToCsv([statementHeaders, ...rows.map((row) => row.values)]);
+}
+
+function accountLabel(account: SinopacAccount): string {
+  return textFromSinopacHtml(account.DataText);
+}
+
+function accountId(account: SinopacAccount): string {
+  return textFromSinopacHtml(account.DataValue);
+}
+
+function accountCurrency(account: SinopacAccount): string {
+  return textFromSinopacHtml(account.DisplayText).toUpperCase();
+}
+
+function matchesFilters(account: SinopacAccount, filters: string[]): boolean {
+  if (filters.length === 0) return true;
+  const haystack =
+    `${accountLabel(account)} ${accountId(account)}`.toLowerCase();
+  return filters.some((filter) => haystack.includes(filter.toLowerCase()));
+}
+
+export function sinopacSortAccounts(
+  accounts: readonly SinopacAccount[],
+): SinopacAccount[] {
+  return [...accounts].sort((left, right) => {
+    const currencyOrder = accountCurrency(left).localeCompare(
+      accountCurrency(right),
+    );
+    if (currencyOrder !== 0) return currencyOrder;
+    const idOrder = accountId(left).localeCompare(accountId(right));
+    if (idOrder !== 0) return idOrder;
+    return accountLabel(left).localeCompare(accountLabel(right));
+  });
+}
+
+export function sinopacFilterAccounts(
+  accounts: SinopacAccount[],
+  accountFilters: string[],
+  currencyFilters: string[],
+): SinopacAccount[] {
+  const currencies = new Set(
+    currencyFilters.map((currency) => currency.toUpperCase()),
+  );
+  return sinopacSortAccounts(
+    accounts.filter((account) => {
+      const currency = accountCurrency(account);
+      return (
+        accountId(account) &&
+        accountLabel(account) &&
+        matchesFilters(account, accountFilters) &&
+        (currencies.size === 0 || currencies.has(currency))
+      );
+    }),
+  );
+}
+
+function accountListFromResponse(response: unknown): SinopacAccount[] {
+  const result = sinopacSingleEnvelope<SinopacAccountResponse>(response, "account list");
+  if (result?.Header === "FAIL" && textFromSinopacHtml(result.Message) === "查無資料")
+    return [];
+  if (result?.Header !== "SUCCESS") {
+    throw new Error(
+      `SinoPac account list failed: ${result?.Message ?? "unknown"}`,
+    );
+  }
+  if (!Array.isArray(result.SubInfo))
+    throw new Error("SinoPac account list response is incomplete.");
+  if (!result.SubInfo.every((account) =>
+    isJsonRecord(account) &&
+    typeof account.DataText === "string" &&
+    typeof account.DataValue === "string" &&
+    typeof account.DisplayText === "string"
+  ))
+    throw new Error("SinoPac account list contains a malformed account.");
+  return result.SubInfo;
+}
+
+function sinopacSingleEnvelope<T>(payload: unknown, label: string): T {
+  if (!Array.isArray(payload) || payload.length !== 1 || !isJsonRecord(payload[0]))
+    throw new Error(`SinoPac ${label} response must contain one object envelope.`);
+  return payload[0] as T;
+}
+
+function validateSinopacTransactionRows(
+  response: SinopacTransactionResponse,
+): SinopacTransactionResponse {
+  if (
+    response.Header === "FAIL" &&
+    textFromSinopacHtml(response.Message) === "查無資料"
+  )
+    return response;
+  if (response.Header !== "SUCCESS")
+    throw new Error(`SinoPac transactions failed: ${response.Message ?? "unknown"}`);
+  if (!Array.isArray(response.SubInfo))
+    throw new Error("SinoPac transaction source is incomplete: SubInfo is missing.");
+  if (!response.SubInfo.every((row) =>
+    isJsonRecord(row) &&
+    Object.values(row).every((value) => typeof value === "string")
+  ))
+    throw new Error("SinoPac transaction source contains a malformed row.");
+  return response;
+}
+
+function queryPeriod(dateRange: DateRange): string {
+  return `${formatSlashDate(dateRange.startDate)} ~ ${formatSlashDate(dateRange.endDate)}`;
+}
+
+export function sinopacSignedInPageUrl(href: string): boolean {
+  return href.startsWith("https://mma.sinopac.com/mma/");
+}
+
+function isServiceErrorUrl(href: string): boolean {
+  try {
+    const url = new URL(href);
+    return url.protocol === "https:"
+      && url.hostname === "mma.sinopac.com"
+      && url.pathname === "/Errors/GenericErrorPage.aspx";
+  } catch {
+    return false;
+  }
+}
+
+/** SinoPac's generic error page would otherwise sit under the five-minute sign-in deadline. */
+async function isSignedIn(scope: FrameScope): Promise<boolean> {
+  const url = scope.page.url();
+  if (isServiceErrorUrl(url)) throw new SourceUnavailableError();
+  if (!sinopacSignedInPageUrl(url)) return false;
+  return await scope.race(
+    scope.page
+      .locator('a#user-logout:visible, a[href*="MMALogout"]:visible')
+      .isVisible()
+      .catch(() => false),
+  );
+}
+
+export function sinopacPasswordExpiryNoticeDismissTargets(): string[] {
+  return [
+    'a:has-text("延用舊密碼"):visible',
+    'button:has-text("延用舊密碼"):visible',
+    'input[value*="延用舊密碼"]:visible',
+    "a.close_x.close:visible",
+    ".close_x.close:visible",
+  ];
+}
+
+async function clickLoginButton(scope: FrameScope): Promise<void> {
+  const visibleButton = scope.page.locator("#MMA_Login");
+  if (await scope.race(visibleButton.isVisible().catch(() => false))) {
+    await scope.withSignal((signal) => visibleButton.click({ signal }));
+    return;
+  }
+  await scope.withSignal((signal) => scope.page.locator('input[alt="登入"]').click({ force: true, signal }));
+}
+
+async function dismissPasswordExpiryNotice(scope: FrameScope): Promise<boolean> {
+  scope.signal.throwIfAborted();
+  for (const selector of sinopacPasswordExpiryNoticeDismissTargets()) {
+    const dismiss = scope.page.locator(selector).first();
+    if (await scope.race(dismiss.isVisible().catch(() => false))) {
+      await scope.withSignal((signal) => dismiss.click({ signal }));
+      await scope.withSignal((signal) =>
+        dismiss.waitFor({ state: "hidden", timeout: 10_000, signal }).catch(() => {}));
+      await scope.withSignal((signal) =>
+        scope.page.waitForLoadState("domcontentloaded", { timeout: 10_000, signal }).catch(() => {}));
+      return true;
+    }
+  }
+  return false;
+}
+
+async function fillLoginForm(
+  scope: FrameScope,
+  credentials: SinopacCredentials,
+): Promise<void> {
+  const { page } = scope;
+  // The App may attach to an existing signed-out browser page. Navigate only
+  // when it is not already at the sign-in entry to avoid duplicate requests.
+  if (!sinopacLoginEntryUrl(page.url())) {
+    await scope.withSignal((signal) => page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", signal }));
+  } else {
+    await scope.withSignal((signal) => page.waitForLoadState("domcontentloaded", { timeout: 60_000, signal }));
+  }
+  await scope.withSignal((signal) => page.locator("form#aspnetForm").waitFor({ timeout: 60_000, signal }));
+
+  const loginInputs = page.locator(
+    "input.selectable:visible, input.tips:visible",
+  );
+
+  await scope.withSignal((signal) => loginInputs
+    .first()
+    .fill(credentials.sinopac_user_id, { signal }));
+  await scope.withSignal((signal) => loginInputs
+    .nth(1)
+    .fill(credentials.sinopac_account, { signal }));
+  await scope.withSignal((signal) => loginInputs
+    .nth(2)
+    .fill(credentials.sinopac_password, { signal }));
+  const captcha = page.locator(SINOPAC_CAPTCHA_INPUT_SELECTOR);
+  await scope.withSignal((signal) => captcha.fill("", { signal }));
+  await scope.withSignal((signal) => captcha.focus({ signal }));
+}
+
+export function sinopacCaptchaAssistanceStage(
+  page: Page,
+): VerificationStage {
+  return {
+    stageId: "sinopac-login-captcha",
+    title: "Enter the SinoPac CAPTCHA",
+    targets: [
+      {
+        id: "captcha-input",
+        label: "CAPTCHA input",
+        semanticId: SINOPAC_CAPTCHA_INPUT_SEMANTIC_ID,
+        modes: ["click", "type"],
+        locator: page.locator(SINOPAC_CAPTCHA_INPUT_SELECTOR),
+      },
+    ],
+    contextRegions: [
+      {
+        id: "captcha-challenge",
+        label: "CAPTCHA challenge and instructions",
+        semanticId: "sinopac.login.captcha-challenge",
+      },
+    ],
+    challengeKind: "text-captcha",
+    charset: "digits",
+    ocrAttemptPlan: [{ recognizer: "ddddocr" }],
+    solverConfidenceThreshold: 0.6,
+    expectedAnswerLength: 6,
+    challengeImageRegion: {
+      id: "captcha-image",
+      label: "CAPTCHA image",
+      semanticId: SINOPAC_CAPTCHA_IMAGE_SEMANTIC_ID,
+      locator: page.locator(SINOPAC_CAPTCHA_IMAGE_SELECTOR),
+    },
+    completion: { mode: "inline", targetIds: ["captcha-input"] },
+    focus: {
+      targetId: "captcha-input",
+      contextRegionIds: ["captcha-challenge"],
+      initialZoom: 1.15,
+    },
+  };
+}
+
+// The logout link can render after a dismissed notice, so give it time before calling the session lost.
+async function sinopacSessionProbe(scope: FrameScope): Promise<boolean> {
+  return sinopacSignedInPageUrl(scope.page.url()) && await scope.withSignal((signal) =>
+    scope.page.locator('a#user-logout, a[href*="MMALogout"]').first()
+      .waitFor({ state: "visible", timeout: 10_000, signal })
+      .then(() => true, () => false));
+}
+
+export function sinopacSignInPlan(credentials: SinopacCredentials): FormPlan {
+  return {
+    signedIn: isSignedIn,
+    fill: (scope) => fillLoginForm(scope, credentials),
+    captcha: {
+      stage: sinopacCaptchaAssistanceStage,
+      answer: (page) => page.locator(SINOPAC_CAPTCHA_INPUT_SELECTOR),
+    },
+    submit: clickLoginButton,
+    prompts: dismissPasswordExpiryNotice,
+    dialogs: "fail",
+    session: sinopacSessionProbe,
+    timeoutMs: 300_000,
+  };
+}
+
+/** The transaction-details page; its load requests the account list. */
+const SINOPAC_TRANSACTION_ROUTE: SinopacMmaRoute = {
+  url: `${SINOPAC_MMA_ORIGIN}/mma/bank/transdetail/mma_transdetail.aspx`,
+  description: "the SinoPac transaction-details form",
+  response: SINOPAC_ACCOUNT_LIST_RESPONSE,
+  ready: (scope) => scope.locator("#StartDate").first().isVisible().catch(() => false),
+};
+
+async function listSinopacAccounts(
+  site: SinopacMmaSite,
+  { reader, validate }: Pick<ProductCollectionHandle, "reader" | "validate">,
+): Promise<SinopacAccount[]> {
+  const { evidence } = await reader.accept(SINOPAC_ACCOUNT_LIST_RESPONSE, await site.open(SINOPAC_TRANSACTION_ROUTE, reader));
+  return await validate(() => {
+    const payload = evidence.value;
+    if (!Array.isArray(payload) || payload.length !== 1 || !isJsonRecord(payload[0]))
+      throw new Error("SinoPac account source response is incomplete.");
+    return accountListFromResponse(payload as SinopacAccountResponse[]);
+  });
+}
+
+/** One window's accepted transaction reply, before its envelope is read. */
+async function querySinopacTransactions(
+  site: SinopacMmaSite,
+  reader: ProviderResponseReader,
+  account: SinopacAccount,
+  dateRange: DateRange,
+  businessDate: string,
+): Promise<unknown> {
+  const body = new URLSearchParams({
+    Acct: accountLabel(account),
+    AcctValue: accountId(account),
+    CurrName: "",
+    QueryType: "3",
+    AcctName: "",
+    Curr: accountCurrency(account),
+    TextType: "",
+    BusinessDate: businessDate,
+    StartDate: dateRange.startDate,
+    EndDate: dateRange.endDate,
+  });
+  const { bytes, response } = await site.post(`${TRANSACTION_ENDPOINT}?${Date.now()}`, { body: body.toString() });
+  const { evidence } = await reader.accept(SINOPAC_TRANSACTION_RESPONSE, { evidence: { kind: "json", bytes }, response });
+  return evidence.value;
+}
+
+type PendingSinopacSource = {
+  account: SinopacAccount;
+  queryPeriods: string[];
+  rows: SinopacStatementRow[];
+};
+
+function emptySinopacDigest(): `sha256:${string}` {
+  return `sha256:${createHash("sha256").update(Buffer.alloc(0)).digest("base64url")}`;
+}
+
+export function buildSinopacCapture(
+  account: SinopacAccount,
+  dateRange: DateRange,
+  observedAt: string,
+  pending: PendingSinopacSource,
+  providerNoData: boolean,
+): SinopacStatementCaptureEvidence {
+  const currency = accountCurrency(account);
+  const product = currency === "TWD" ? "domestic-deposit" : "foreign-currency";
+  const csv = sinopacStatementRowsToCsv(pending.rows);
+  const hasRows = pending.rows.length > 0;
+  const accountNumber = deriveSinopacStatementAccountNumberEvidence(
+    accountId(account),
+  );
+  return {
+    evidenceVersion: "capture-evidence-v1",
+    source: "sinopac",
+    product,
+    providerGuaranteed: false,
+    observedAt,
+    account: {
+      value: accountId(account),
+      label: accountLabel(account),
+      currency,
+      ...(accountNumber ? { accountNumber } : {}),
+    },
+    queryRange: dateRange,
+    downloads: [
+      {
+        filename: hasRows
+          ? "sinopac-statement-export.csv"
+          : "provider-no-data.csv",
+        byteLength: hasRows ? Buffer.byteLength(csv) : 0,
+        contentDigest: hasRows
+          ? `sha256:${createHash("sha256").update(csv).digest("base64url")}`
+          : emptySinopacDigest(),
+        columnNames: SINOPAC_DOMESTIC_DEPOSIT_COLUMN_NAMES,
+        rows: pending.rows.map((row, rowOrdinal) => ({
+          rowOrdinal,
+          values: row.values,
+        })),
+        queryPeriods: pending.queryPeriods,
+        terminal: true,
+      },
+    ],
+    ...(hasRows || !providerNoData
+      ? {}
+      : { zeroResultAuthority: "provider-explicit-no-data" as const }),
+    provenance: {
+      source: "sinopac-mma-json-statement-query",
+      responseBodyRetained: false,
+      semantics: "unresolved",
+      accountEndpoint: "ws_debitacct.ashx",
+      transactionEndpoint: "ws_transdetailMerge.ashx",
+    },
+  };
+}
+
+function sinopacCaptureId(observedAt: string): string {
+  return `sinopac-source-${createHash("sha256")
+    .update(`sinopac-source-capture-v1\0${observedAt}`)
+    .digest("hex")
+    .slice(0, 24)}-${Date.now()}`;
+}
+
+/** Observe the balance page's response; the snapshot module decodes and parses it. */
+export type SinopacReadCurrentDepositBalanceResponse = () => Promise<SinopacCurrentDepositResponse>;
+
+/** SinoPac's signed-in deposit pages, read as the verbs the deposit runner needs (ADR 0065). */
+export type SinopacDepositSource = Readonly<{
+  /** Opens the transaction-details page and reads the account list it requests. */
+  listAccounts: () => Promise<SinopacAccount[]>;
+  queryTransactions: (
+    account: SinopacAccount,
+    window: DateRange,
+    businessDate: string,
+  ) => Promise<SinopacTransactionResponse>;
+  readCurrentBalances: SinopacReadCurrentDepositBalanceResponse;
+}>;
+
+export function sinopacDepositSource(
+  site: SinopacMmaSite,
+  product: Pick<ProductCollectionHandle, "reader" | "validate">,
+): SinopacDepositSource {
+  const { reader, validate } = product;
+  return {
+    listAccounts: () => listSinopacAccounts(site, product),
+    queryTransactions: async (account, window, businessDate) => {
+      const payload = await querySinopacTransactions(site, reader, account, window, businessDate);
+      return await validate(() => sinopacSingleEnvelope<SinopacTransactionResponse>(payload, "transaction"));
+    },
+    readCurrentBalances: () => readSinopacCurrentDepositBalanceResponse(site, reader),
+  };
+}
+
+/** One selected account's statement capture, structurally admitted as it was read. */
+export type SinopacDepositAccountRead = Readonly<{
+  capture: SinopacStatementValidatedCapture;
+  rowCount: number;
+  providerNoData: boolean;
+}>;
+
+export type SinopacDepositSourceSnapshot = Readonly<{
+  observedAt: string;
+  accounts: readonly SinopacDepositAccountRead[];
+}>;
+
+/** Read every selected account's query windows from SinoPac (ADR 0065). */
+export async function readSinopacDepositSource(
+  source: SinopacDepositSource,
+  input: SinopacWorkflowInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+): Promise<SinopacDepositSourceSnapshot> {
+  const { signal } = context;
+  const { event } = product;
+  await event("collection", "started", "account-list-collection-started");
+  const listed = await withAbort(source.listAccounts(), signal);
+  signal.throwIfAborted();
+  await event("collection", "advanced", "account-list-collected", {
+    completed: listed.length,
+    total: listed.length,
+  });
+  const observedAt = context.now();
+  const period = product.collectionPeriod();
+  const windows = period.windows.map(sinopacWindow);
+  const businessDate = period.end.replaceAll("-", "");
+  const accounts = sinopacFilterAccounts(
+    listed,
+    input.accountFilters,
+    input.currencyFilters,
+  );
+
+  if (accounts.length === 0) {
+    if (
+      input.accountFilters.length === 0 &&
+      input.currencyFilters.length === 0
+    ) {
+      throw new StatementComponentAbsentError(
+        "SinoPac did not expose any bank account or currency for this login.",
+      );
+    }
+    throw new Error(
+      "No SinoPac accounts matched accountFilters/currencyFilters.",
+    );
+  }
+
+  const reads: SinopacDepositAccountRead[] = [];
+  const sourceTotal = accounts.length * windows.length;
+  let sourceCompleted = 0;
+  await event("collection", "started", "source-collection-started", {
+    completed: 0,
+    total: sourceTotal,
+  });
+  for (const account of accounts) {
+    const rows: SinopacStatementRow[] = [];
+    let explicitNoData = true;
+    for (const window of windows) {
+      signal.throwIfAborted();
+      await event("decoding", "started", "source-decoding-started", {
+        completed: sourceCompleted,
+        total: sourceTotal,
+      });
+      const queried = await withAbort(
+        source.queryTransactions(account, window, businessDate),
+        signal,
+      );
+      const response = await product.validate(() => validateSinopacTransactionRows(queried));
+      signal.throwIfAborted();
+      if (
+        response.Header !== "FAIL" ||
+        textFromSinopacHtml(response.Message) !== "查無資料"
+      )
+        explicitNoData = false;
+      rows.push(...sinopacApiRowsToStatementRows(response.SubInfo ?? []));
+      sourceCompleted += 1;
+      await event("decoding", "advanced", "source-decoding-completed", {
+        completed: sourceCompleted,
+        total: sourceTotal,
+      });
+      await event("collection", "advanced", "account-window-collected", {
+        completed: sourceCompleted,
+        total: sourceTotal,
+      });
+    }
+    const pending: PendingSinopacSource = {
+      account,
+      queryPeriods: windows.map(queryPeriod),
+      rows: sortRows(rows),
+    };
+    await event("validation", "started", "source-validation-started", {
+      completed: reads.length,
+      total: accounts.length,
+    });
+    const structuralCapture = await product.validate(() => {
+      const admission = admitSinopacStatementCaptureEvidence(
+        buildSinopacCapture(
+          account,
+          sinopacWindow(period),
+          observedAt,
+          pending,
+          explicitNoData,
+        ),
+      );
+      if (admission.status !== "admissible" || !admission.capture)
+        throw new Error(
+          `SinoPac statement source admission blocked: ${admission.diagnostics.join(", ")}`,
+        );
+      return admission.capture;
+    });
+    reads.push({
+      capture: structuralCapture,
+      rowCount: pending.rows.length,
+      providerNoData: explicitNoData,
+    });
+    await event("validation", "advanced", "source-validation-completed", {
+      completed: reads.length,
+      total: accounts.length,
+    });
+  }
+  return { observedAt, accounts: reads };
+}
+
+/**
+ * Build and stage deposit items from a read snapshot. Current balances are
+ * read only when at least one account was admitted as financial data.
+ */
+export async function stageSinopacDeposit(
+  snapshot: SinopacDepositSourceSnapshot,
+  _input: SinopacWorkflowInput,
+  product: ProductCollectionHandle,
+  readCurrentBalances: SinopacReadCurrentDepositBalanceResponse,
+): Promise<ProductCollectionSummary> {
+  const { observedAt } = snapshot;
+  const captureOccurrenceId = sinopacCaptureId(observedAt);
+  const admissions: DepositAdmission<ExistingSinopacFinancialCapture>[] = [];
+  for (const [index, { capture }] of snapshot.accounts.entries()) {
+    admissions.push(await admitDeposit<ExistingSinopacFinancialCapture>(product, () => {
+      const sourceCaptureId = `${captureOccurrenceId}:source:${index}`;
+      const verdict = capture.product === "domestic-deposit"
+        ? buildSinopacDomesticDepositFinancialCaptureForPGlite({
+            capture,
+            captureId: `sinopac-financial-${sinopacCaptureId(observedAt)}-${index}`,
+            sourceCaptureId,
+          })
+        : buildSinopacForeignCurrencyFinancialCaptureForPGlite(
+            capture,
+            `${captureOccurrenceId}:foreign:${index}`,
+            sourceCaptureId,
+          );
+      if (verdict.sourceOnly) return { ...verdict, product: capture.product };
+      return {
+        ...verdict,
+        product: capture.product,
+        balance: {
+          identity: verdict.capture.identity,
+          sourceCurrency: capture.product === "domestic-deposit" ? "TWD" : capture.account.currency,
+        },
+      };
+    }));
+  }
+  await stageCanonicalDeposits(product, admissions, {
+    snapshot: sinopacCurrentBalanceSnapshot,
+    acquire: readCurrentBalances,
+  });
+  return {
+    rowCount: snapshot.accounts.reduce((count, read) => count + read.rowCount, 0),
+    sourceCaptureCount: snapshot.accounts.length,
+    counts: {
+      accountCount: snapshot.accounts.length,
+      skippedAccountCount: snapshot.accounts.filter((read) => read.providerNoData).length,
+    },
+  };
+}
+
+/** Read SinoPac's deposit source from the signed-in MMA site, then build and stage from it. */
+export async function runSinopacDeposit(
+  site: SinopacMmaSite,
+  input: SinopacWorkflowInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+): Promise<ProductCollectionSummary> {
+  const source = sinopacDepositSource(site, product);
+  const snapshot = await readSinopacDepositSource(source, input, context, product);
+  return await stageSinopacDeposit(snapshot, input, product, source.readCurrentBalances);
+}
+
+export type SinopacProviderWorkflowDependencies = Readonly<{
+  collectDeposit?: typeof runSinopacDeposit;
+  cardTransport?: SinopacCardTransport;
+  loanTransport?: SinopacLoanTransport;
+}>;
+
+export type SinopacWorkflowEntry = VerifiedWorkflowEntry<
+  "financialCommit" | "products",
+  SinopacWorkflowInput,
+  WorkflowRunResult,
+  "previewWrite",
+  SinopacVerifiedInput
+>;
+
+/** SinoPac's entry with its page transports replaced, for checks that run without a bank page. */
+export function sinopacWorkflowWith(dependencies: SinopacProviderWorkflowDependencies): SinopacWorkflowEntry {
+  return {
+    parseInput(verified, raw) {
+      const parsed = sinopacInputSchema.safeParse(raw);
+      if (!parsed.success) throw new Error("SinoPac workflow input is invalid.");
+      return { ...verified, ...parsed.data };
+    },
+    run: (context, input) => runSinopacWorkflow(context, input, dependencies),
+  };
+}
+
+/** App-owned entry point for SinoPac statement collection and canonical admission. */
+export const sinopacWorkflow = sinopacWorkflowWith({});
+
+async function runSinopacWorkflow(
+  context: WorkflowContextWith<"financialCommit" | "products", "previewWrite">,
+  input: SinopacWorkflowInput,
+  dependencies: SinopacProviderWorkflowDependencies,
+): Promise<WorkflowRunResult> {
+  const collectDeposit = dependencies.collectDeposit ?? runSinopacDeposit;
+
+  return await context.browser.withPage(async (page) => {
+    const { assertSession } = await signIn(context, page, SINOPAC_SOURCE, sinopacSignInPlan(input.credentials));
+
+    context.signal.throwIfAborted();
+    const site = sinopacMmaSite(page, context);
+
+    const summary = await context.products.collect({
+      deposit: (product) => collectDeposit(site, input, context, product),
+    }, {
+      assertSession,
+      attached: {
+        collectors: () => ({
+          // Attached products have no structure report yet, so responses are validated but not kept.
+          credit_card: ({ reader }) => collectSinopacCreditCards({
+            transport: dependencies.cardTransport ?? sinopacCardTransport(site, reader),
+            collectedAt: context.now(),
+            observe: () => undefined,
+          }),
+          loan: ({ reader }) => collectSinopacLoans({
+            transport: dependencies.loanTransport ?? sinopacLoanTransport(site, reader),
+            collectedAt: context.now(),
+          }),
+        }),
+        assertSession,
+      },
+    });
+    return productRunResult(summary);
+  });
+}

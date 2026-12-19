@@ -1,0 +1,5 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+interface:
+  display_name: "Electron CDP Debugging"
+  short_description: "Debug this Electron app through CDP"
+  default_prompt: "Use $electron-cdp-debugging to inspect and verify this project's Electron desktop app."

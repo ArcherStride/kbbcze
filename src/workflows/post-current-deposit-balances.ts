@@ -1,0 +1,588 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { randomUUID } from "node:crypto";
+import { canonicalDigest } from "../ledger/canonical/canonical-digest.ts";
+import type { Page } from "playwright";
+import {
+  type CurrentDepositBalanceCaptureInput,
+  type CurrentDepositExactAmount,
+} from "../ledger/pglite/current-deposit-admission.ts";
+import { CURRENT_DEPOSIT_BALANCE_ROUTE_CONTRACTS } from "../ledger/canonical/current-deposit-route-contracts.ts";
+import { parseProviderDecimal, type ProviderDecimalPolicy } from "../lib/shared-money/exact-money.ts";
+import { frameScope } from "./frame-scope.ts";
+import {
+  assembleCurrentDepositCapture,
+  CURRENT_DEPOSIT_BALANCE_STAGING,
+  type CurrentBalanceCaptureMatching,
+  type CurrentStateSnapshotDeclaration,
+} from "./current-state-snapshot-capture.ts";
+import type { ProviderResponseReader } from "./provider-response-reader.ts";
+import {
+  type ProviderResponse,
+  type ProviderResponseDeclaration,
+  type ProviderEvidence,
+  type VerifiedProviderResponse,
+} from "./provider-response.ts";
+import { trimSourceLexeme } from "../lib/automation/source-text.ts";
+import { isRecord } from "./json-record.ts";
+
+/**
+ * iPost's asset overview is a normal authenticated page.  Its click handler
+ * sends this generic dispatcher request; the request discriminants are the
+ * only request details retained by this adapter.
+ */
+const CONTRACT = CURRENT_DEPOSIT_BALANCE_ROUTE_CONTRACTS["post/domestic-deposit/current-balance-v1"];
+const POST_CURRENT_DEPOSIT_BALANCE_PAGE_URL =
+  "https://ipost.post.gov.tw/pst/index.html" as const;
+
+type JsonRecord = Record<string, unknown>;
+
+type PostCurrentDepositExactInteger = Readonly<{
+  coefficient: string;
+  scale: 0;
+  /** The provider BAL string after surrounding whitespace cleanup only. */
+  sourceLexeme: string;
+}>;
+
+/**
+ * The EsoafDispatcher POST. HTTP Date is optional because the EndBracket's
+ * SERVER_TIMESTAMP may carry the provider time instead.
+ */
+export const POST_CURRENT_DEPOSIT_RESPONSE: ProviderResponseDeclaration<"optional"> = {
+  label: "Post current deposit",
+  host: CONTRACT.endpointHost,
+  endpoints: [{
+    path: CONTRACT.endpointPath,
+    method: "POST",
+    contentType: /^application\/json(?:\s*;|$)/iu,
+  }],
+  cacheControl: CONTRACT.requiredCacheTokens,
+  providerDate: "optional",
+};
+
+export type PostCurrentDepositBalanceRow = Readonly<{
+  source: "post";
+  stream: "domestic-deposit";
+  /** The complete fourteen-digit ACT_NO, including leading zeroes. */
+  accountNumber: string;
+  sourceAccountKey: string;
+  currency: "TWD";
+  /** Only the PS row's BAL becomes the ledger observation. */
+  ledger: PostCurrentDepositExactInteger;
+  effectiveAt: string;
+  effectiveTimeBasis: "provider-http-date" | "provider-system-time";
+  effectiveTimeSourceField: "HTTP Date" | "SERVER_TIMESTAMP";
+  effectiveTimeSourceValue: string;
+  providerHttpDate?: string;
+  providerServerTimestamp?: string;
+  observedAt: string;
+  sourceEvidence: Readonly<{
+    endpoint: typeof CONTRACT.endpointPath;
+    status: 200;
+    contentType: string;
+    cacheControl: string;
+    txnCode: typeof CONTRACT.requestDiscriminant.txnCode;
+    bizCode: typeof CONTRACT.requestDiscriminant.bizCode;
+    pageCount: typeof CONTRACT.requestDiscriminant.pageCount;
+    contractVersion: typeof CONTRACT.contractVersion;
+  }>;
+}>;
+
+export type ExistingPostCurrentDepositFinancialCapture = Readonly<{
+  identity: Readonly<{
+    integrationNamespace: string;
+    sourceConnectionKey: string;
+    identityEpochKey: string;
+    stream: string;
+    subjectDigest: string;
+    accountNo: string;
+    sourceAccountKey?: string;
+    accountNumber?: Readonly<{ value: string }> | null;
+    currency: string | null;
+  }>;
+}>;
+
+function requiredString(value: unknown, label: string): string {
+  if (typeof value !== "string")
+    throw new Error(`Post current deposit ${label} must be a string.`);
+  const text = trimSourceLexeme(value);
+  if (text === "")
+    throw new Error(`Post current deposit ${label} is blank.`);
+  return text;
+}
+
+function parseServerTimestamp(value: unknown): {
+  raw: string;
+  effectiveAt: string;
+  milliseconds: number;
+} | null {
+  if (value === undefined || value === null) return null;
+  const raw = requiredString(value, "SERVER_TIMESTAMP");
+  if (!/^\d{10}$/u.test(raw))
+    throw new Error("Post current deposit SERVER_TIMESTAMP must be epoch seconds.");
+  const seconds = Number(raw);
+  const milliseconds = seconds * 1_000;
+  if (!Number.isSafeInteger(seconds) || !Number.isSafeInteger(milliseconds))
+    throw new Error("Post current deposit SERVER_TIMESTAMP is invalid.");
+  const date = new Date(milliseconds);
+  if (Number.isNaN(date.getTime()))
+    throw new Error("Post current deposit SERVER_TIMESTAMP is invalid.");
+  return { raw, effectiveAt: date.toISOString(), milliseconds };
+}
+
+function providerTime(
+  httpDate: VerifiedProviderResponse<"optional">["providerDate"],
+  serverTimestamp: unknown,
+): {
+  effectiveAt: string;
+  effectiveTimeBasis: PostCurrentDepositBalanceRow["effectiveTimeBasis"];
+  effectiveTimeSourceField: PostCurrentDepositBalanceRow["effectiveTimeSourceField"];
+  effectiveTimeSourceValue: string;
+  providerHttpDate?: string;
+  providerServerTimestamp?: string;
+} {
+  const serverTime = parseServerTimestamp(serverTimestamp);
+  if (!httpDate && !serverTime)
+    throw new Error(
+      "Post current deposit response has no supported provider timestamp.",
+    );
+  if (
+    httpDate &&
+    serverTime &&
+    Math.abs(Date.parse(httpDate.effectiveAt) - serverTime.milliseconds) > 10_000
+  )
+    throw new Error(
+      "Post current deposit provider timestamps disagree by more than ten seconds.",
+    );
+  if (httpDate) {
+    return {
+      effectiveAt: httpDate.effectiveAt,
+      effectiveTimeBasis: "provider-http-date",
+      effectiveTimeSourceField: "HTTP Date",
+      effectiveTimeSourceValue: httpDate.raw,
+      providerHttpDate: httpDate.raw,
+      ...(serverTime ? { providerServerTimestamp: serverTime.raw } : {}),
+    };
+  }
+  return {
+    effectiveAt: serverTime!.effectiveAt,
+    effectiveTimeBasis: "provider-system-time",
+    effectiveTimeSourceField: "SERVER_TIMESTAMP",
+    effectiveTimeSourceValue: serverTime!.raw,
+    providerServerTimestamp: serverTime!.raw,
+  };
+}
+
+/** The request body is parsed for its discriminants and never returned. */
+function requireRequest(requestPostData: string | null): {
+  txnCode: typeof CONTRACT.requestDiscriminant.txnCode;
+  bizCode: typeof CONTRACT.requestDiscriminant.bizCode;
+  pageCount: typeof CONTRACT.requestDiscriminant.pageCount;
+} {
+  if (typeof requestPostData !== "string" || requestPostData.trim() === "")
+    throw new Error("Post current deposit request body is missing.");
+  let request: unknown;
+  try {
+    request = JSON.parse(requestPostData);
+  } catch {
+    throw new Error("Post current deposit request body is not valid JSON.");
+  }
+  if (!isRecord(request))
+    throw new Error("Post current deposit request body is not an object.");
+  if (!isRecord(request.header))
+    throw new Error("Post current deposit request header is missing.");
+  if (request.header.TxnCode !== CONTRACT.requestDiscriminant.txnCode)
+    throw new Error("Post current deposit request TxnCode is unexpected.");
+  if (request.header.BizCode !== CONTRACT.requestDiscriminant.bizCode)
+    throw new Error("Post current deposit request BizCode is unexpected.");
+  if (!isRecord(request.body) || request.body.pageCount !== CONTRACT.requestDiscriminant.pageCount)
+    throw new Error("Post current deposit request pageCount is unexpected.");
+  return {
+    txnCode: CONTRACT.requestDiscriminant.txnCode,
+    bizCode: CONTRACT.requestDiscriminant.bizCode,
+    pageCount: CONTRACT.requestDiscriminant.pageCount,
+  };
+}
+
+const POST_AMOUNT: ProviderDecimalPolicy = {
+  internalWhitespace: "reject",
+  grouping: "none",
+  digits: "integer",
+};
+
+function parseExactInteger(
+  value: unknown,
+  label: string,
+): PostCurrentDepositExactInteger {
+  const sourceLexeme = requiredString(value, label);
+  const amount = parseProviderDecimal(sourceLexeme, POST_AMOUNT);
+  if (!amount)
+    throw new Error(`Post current deposit ${label} must be an exact integer string.`);
+  return { coefficient: amount.coefficient, scale: 0, sourceLexeme };
+}
+
+function parseScreenAndEndBracket(
+  payload: unknown,
+): {
+  itemList: readonly JsonRecord[];
+  serverTimestamp?: string;
+} {
+  if (!Array.isArray(payload) || payload.length !== 2)
+    throw new Error("Post current deposit response must contain Screen and EndBracket envelopes.");
+  const screen = payload[0];
+  const endBracket = payload[1];
+  if (!isRecord(screen) || !isRecord(screen.header) || !isRecord(screen.body))
+    throw new Error("Post current deposit Screen envelope is malformed.");
+  if (screen.header.EndBracket !== false || screen.header.OutputType !== "Screen")
+    throw new Error("Post current deposit Screen envelope discriminant is unexpected.");
+  if (!Array.isArray(screen.body.itemList))
+    throw new Error("Post current deposit Screen itemList is missing.");
+  if (!screen.body.itemList.every(isRecord))
+    throw new Error("Post current deposit Screen itemList contains a malformed row.");
+  if (!isRecord(endBracket) || !isRecord(endBracket.header) || !isRecord(endBracket.body))
+    throw new Error("Post current deposit EndBracket envelope is malformed.");
+  if (
+    endBracket.header.EndBracket !== false ||
+    endBracket.header.OutputType !== "EndBracket" ||
+    endBracket.body.result !== "success"
+  )
+    throw new Error("Post current deposit EndBracket success discriminant is invalid.");
+  let serverTimestamp: string | undefined;
+  if (endBracket.header.OutputData !== undefined) {
+    if (!isRecord(endBracket.header.OutputData))
+      throw new Error("Post current deposit EndBracket timestamp is malformed.");
+    if (endBracket.header.OutputData.SERVER_TIMESTAMP !== undefined)
+      serverTimestamp = requiredString(
+        endBracket.header.OutputData.SERVER_TIMESTAMP,
+        "SERVER_TIMESTAMP",
+      );
+  }
+  return {
+    itemList: screen.body.itemList,
+    serverTimestamp,
+  };
+}
+
+/**
+ * Parse one complete EB100103 response.  Unsupported account categories are
+ * ignored after their discriminator is checked; only PS rows can establish a
+ * current domestic-deposit ledger balance.
+ */
+export function parsePostCurrentDepositBalanceSnapshot(input: Readonly<{
+  payload: unknown;
+  response: VerifiedProviderResponse<"optional">;
+  requestPostData: string | null;
+}>): readonly PostCurrentDepositBalanceRow[] {
+  const request = requireRequest(input.requestPostData);
+  const { itemList, serverTimestamp } = parseScreenAndEndBracket(input.payload);
+  const time = providerTime(input.response.providerDate, serverTimestamp);
+  if (itemList.length === 0)
+    throw new Error("Post current deposit response itemList is empty.");
+  const rows: PostCurrentDepositBalanceRow[] = [];
+  const seen = new Set<string>();
+  for (const [index, item] of itemList.entries()) {
+    const accountType = requiredString(
+      item.ACT_TYPE,
+      `itemList[${index}].ACT_TYPE`,
+    );
+    if (accountType !== "PS") continue;
+    const accountNumber = requiredString(
+      item.ACT_NO,
+      `itemList[${index}].ACT_NO`,
+    );
+    if (!/^\d{14}$/u.test(accountNumber))
+      throw new Error(
+        `Post current deposit itemList[${index}].ACT_NO must be a fourteen-digit account number.`,
+      );
+    if (seen.has(accountNumber))
+      throw new Error("Post current deposit response contains a duplicate PS account.");
+    seen.add(accountNumber);
+    const ledger = parseExactInteger(item.BAL, `itemList[${index}].BAL`);
+    rows.push({
+      source: "post",
+      stream: "domestic-deposit",
+      accountNumber,
+      sourceAccountKey: accountNumber,
+      currency: "TWD",
+      ledger,
+      effectiveAt: time.effectiveAt,
+      effectiveTimeBasis: time.effectiveTimeBasis,
+      effectiveTimeSourceField: time.effectiveTimeSourceField,
+      effectiveTimeSourceValue: time.effectiveTimeSourceValue,
+      ...(time.providerHttpDate ? { providerHttpDate: time.providerHttpDate } : {}),
+      ...(time.providerServerTimestamp
+        ? { providerServerTimestamp: time.providerServerTimestamp }
+        : {}),
+      observedAt: input.response.observedAt,
+      sourceEvidence: {
+        endpoint: CONTRACT.endpointPath,
+        status: 200,
+        contentType: input.response.contentType,
+        cacheControl: input.response.cacheControl,
+        txnCode: request.txnCode,
+        bizCode: request.bizCode,
+        pageCount: request.pageCount,
+        contractVersion: CONTRACT.contractVersion,
+      },
+    });
+  }
+  if (rows.length === 0)
+    throw new Error("Post current deposit response contains no PS account.");
+  return rows;
+}
+
+function requestMatchesCurrentBalanceDiscriminants(postData: string | null): boolean {
+  if (!postData) return false;
+  try {
+    const request: unknown = JSON.parse(postData);
+    return (
+      isRecord(request) &&
+      isRecord(request.header) &&
+      request.header.TxnCode === CONTRACT.requestDiscriminant.txnCode &&
+      request.header.BizCode === CONTRACT.requestDiscriminant.bizCode &&
+      isRecord(request.body) &&
+      request.body.pageCount === CONTRACT.requestDiscriminant.pageCount
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isPostIndexUrl(href: string): boolean {
+  try {
+    const current = new URL(href);
+    const expected = new URL(POST_CURRENT_DEPOSIT_BALANCE_PAGE_URL);
+    return (
+      current.origin === expected.origin &&
+      current.pathname === expected.pathname
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The asset-overview response iPost's page triggers, before decoding. */
+export type PostCurrentDepositResponse = Readonly<{
+  evidence: Extract<ProviderEvidence, { kind: "json" }>;
+  response: ProviderResponse;
+  /** The request body is parsed for its discriminants and never returned. */
+  requestPostData: string | null;
+}>;
+
+/**
+ * Enter the authenticated asset-overview page and passively observe its POST,
+ * read through `reader` so a refused reply fails inside its validation.
+ */
+export async function readPostCurrentDepositBalanceResponse(
+  page: Page,
+  input: Readonly<{ signal: AbortSignal; reader: ProviderResponseReader; timeoutMs?: number }>,
+): Promise<PostCurrentDepositResponse> {
+  const scope = frameScope(page, input.signal);
+  const timeoutMs = input.timeoutMs ?? 60_000;
+  if (!isPostIndexUrl(page.url())) {
+    await scope.withSignal((signal) =>
+      page.goto(POST_CURRENT_DEPOSIT_BALANCE_PAGE_URL, {
+        waitUntil: "domcontentloaded",
+        timeout: timeoutMs,
+        signal,
+      }));
+  }
+  const overview = page.getByText("資產總覽", { exact: true }).first();
+  await scope.withSignal((signal) => overview.waitFor({ state: "visible", timeout: timeoutMs, signal }));
+  const captured = await input.reader.acquire(scope, POST_CURRENT_DEPOSIT_RESPONSE, {
+    evidence: "json",
+    request: (request) => requestMatchesCurrentBalanceDiscriminants(request.postData),
+    timeoutMs,
+    trigger: () => scope.withSignal((signal) => overview.click({ signal })),
+  });
+  return { evidence: captured.evidence, response: captured.response, requestPostData: captured.request.postData };
+}
+
+/**
+ * Join a PS row to an already admitted Post financial account.  This function
+ * never creates identity keys from a current-summary row.
+ */
+function buildPostCurrentDepositBalanceCapture(
+  row: PostCurrentDepositBalanceRow,
+  financialCapture: ExistingPostCurrentDepositFinancialCapture,
+): CurrentDepositBalanceCaptureInput {
+  const identity = financialCapture.identity;
+  const sourceAccountKey = identity.sourceAccountKey ?? identity.accountNo;
+  if (
+    identity.integrationNamespace !== "post" ||
+    identity.stream !== "domestic-deposit" ||
+    identity.currency !== "TWD"
+  )
+    throw new Error("Post current deposit identity is not an admitted TWD domestic account.");
+  if (
+    identity.accountNo !== row.accountNumber ||
+    sourceAccountKey !== row.sourceAccountKey ||
+    (identity.accountNumber?.value !== undefined &&
+      identity.accountNumber.value !== row.accountNumber)
+  )
+    throw new Error(
+      "Post current deposit ACT_NO does not exactly match the existing financial account.",
+    );
+  const balance: CurrentDepositExactAmount = {
+    coefficient: row.ledger.coefficient,
+    scale: row.ledger.scale,
+  };
+  const scopeDate = row.effectiveAt.slice(0, 10);
+  return assembleCurrentDepositCapture({
+    captureId: `post-current-${randomUUID()}`,
+    authorityRoute: "post/domestic-deposit/current-balance-v1",
+    contractVersion: CONTRACT.contractVersion,
+    subjectDigest: identity.subjectDigest,
+    identity: {
+      integrationNamespace: "post",
+      sourceConnectionKey: identity.sourceConnectionKey,
+      identityEpochKey: identity.identityEpochKey,
+      stream: "domestic-deposit",
+      sourceAccountKey,
+    },
+    observedAt: row.observedAt,
+    scope: {
+      startDate: scopeDate,
+      endDate: scopeDate,
+      contractFingerprint: canonicalDigest(
+        "post-current-deposit-contract-v1",
+        CONTRACT.contractVersion,
+      ),
+      preflightFingerprint: canonicalDigest(
+        "post-current-deposit-preflight-v1",
+        identity.subjectDigest,
+        scopeDate,
+      ),
+    },
+    providerResponse: {
+      endpoint: `https://${CONTRACT.endpointHost}${row.sourceEvidence.endpoint}`,
+      status: 200,
+      cacheControl: row.sourceEvidence.cacheControl,
+      requestDiscriminant: {
+        txnCode: row.sourceEvidence.txnCode,
+        bizCode: row.sourceEvidence.bizCode,
+        pageCount: row.sourceEvidence.pageCount,
+      },
+    },
+    page: {
+      metadata: {
+        source: "post-current-deposit-overview",
+        endpoint: row.sourceEvidence.endpoint,
+        txnCode: row.sourceEvidence.txnCode,
+        bizCode: row.sourceEvidence.bizCode,
+        pageCount: row.sourceEvidence.pageCount,
+        accountNumber: row.accountNumber,
+        balanceSourceLexeme: row.ledger.sourceLexeme,
+        effectiveAt: row.effectiveAt,
+        effectiveTimeSourceField: row.effectiveTimeSourceField,
+        contractVersion: row.sourceEvidence.contractVersion,
+        ...(row.providerHttpDate
+          ? { providerHttpDate: row.providerHttpDate }
+          : {}),
+        ...(row.providerServerTimestamp
+          ? { providerServerTimestamp: row.providerServerTimestamp }
+          : {}),
+      },
+    },
+  }, [{
+    sourceRecordKey: canonicalDigest(
+      "post-current-deposit-source-record-v1",
+      row.sourceAccountKey,
+      row.currency,
+      row.effectiveAt,
+      balance.coefficient,
+      String(balance.scale),
+    ),
+    providerKey: canonicalDigest(
+      "post-current-deposit-provider-record-v1",
+      row.sourceAccountKey,
+      row.currency,
+      row.effectiveAt,
+    ),
+    observationKey: canonicalDigest(
+      "post-current-deposit-observation-v1",
+      row.sourceAccountKey,
+      row.currency,
+    ),
+    balanceKind: "ledger",
+    sourceField: "BAL",
+    currency: row.currency,
+    value: balance,
+    time: {
+      effectiveAt: row.effectiveAt,
+      effectiveTimeBasis: row.effectiveTimeBasis,
+      effectiveTimeRuleVersion: CONTRACT.contractVersion,
+      sourceField: row.effectiveTimeSourceField,
+      sourceValue: row.effectiveTimeSourceValue,
+      contractVersion: CONTRACT.contractVersion,
+    },
+    timeInRecord: true,
+    compact: {
+      source: "post",
+      accountNumber: row.accountNumber,
+      sourceAccountKey: row.sourceAccountKey,
+      currency: row.currency,
+      balanceSourceLexeme: row.ledger.sourceLexeme,
+      effectiveAt: row.effectiveAt,
+      effectiveTimeSourceField: row.effectiveTimeSourceField,
+      effectiveTimeSourceValue: row.effectiveTimeSourceValue,
+      sourceEvidence: { ...row.sourceEvidence },
+      ...(row.providerHttpDate ? { providerHttpDate: row.providerHttpDate } : {}),
+      ...(row.providerServerTimestamp
+        ? { providerServerTimestamp: row.providerServerTimestamp }
+        : {}),
+    },
+  }]);
+}
+
+/**
+ * Chunghwa Post keys a balance by each capture's own stream and source account
+ * key. Every Post capture carries one constant source connection and the
+ * identity epoch of the run's single human attestation manifest, so captures
+ * spanning more than one connection or epoch fail closed before matching. A
+ * row with no admitted capture fails the run. The first capture wins.
+ */
+const postCurrentBalanceCaptureMatching: CurrentBalanceCaptureMatching<
+  Readonly<{ stream: string; sourceAccountKey: string }>,
+  ExistingPostCurrentDepositFinancialCapture
+> = {
+  captureKey: ({ identity }) =>
+    `${identity.stream}\u0000${identity.sourceAccountKey ?? identity.accountNo}`,
+  rowKey: (row) => `${row.stream}\u0000${row.sourceAccountKey}`,
+  duplicates: "first-wins",
+  sameIdentity: (kept, candidate) =>
+    kept.identity.sourceConnectionKey === candidate.identity.sourceConnectionKey &&
+    kept.identity.identityEpochKey === candidate.identity.identityEpochKey &&
+    kept.identity.accountNo === candidate.identity.accountNo &&
+    kept.identity.accountNumber?.value === candidate.identity.accountNumber?.value &&
+    kept.identity.subjectDigest === candidate.identity.subjectDigest &&
+    kept.identity.currency === candidate.identity.currency,
+  ambiguousMessage: "Post current deposit identities are ambiguous across financial captures.",
+  oneScope: {
+    scope: ({ identity }) => `${identity.sourceConnectionKey}\u0000${identity.identityEpochKey}`,
+    message:
+      "Post current deposit captures span more than one source connection or identity epoch.",
+  },
+  unmatched: {
+    kind: "throw",
+    message:
+      "Post current deposit snapshot contains an account without an existing admitted identity.",
+  },
+};
+
+export const postCurrentBalanceSnapshot: CurrentStateSnapshotDeclaration<
+  PostCurrentDepositResponse,
+  PostCurrentDepositBalanceRow,
+  ExistingPostCurrentDepositFinancialCapture,
+  "optional"
+> = {
+  product: "current-balance",
+  response: POST_CURRENT_DEPOSIT_RESPONSE,
+  parse: (decoded, response, acquired) => parsePostCurrentDepositBalanceSnapshot({
+    payload: decoded.value,
+    response,
+    requestPostData: acquired.requestPostData,
+  }),
+  kind: CURRENT_DEPOSIT_BALANCE_STAGING,
+  matching: postCurrentBalanceCaptureMatching,
+  build: buildPostCurrentDepositBalanceCapture,
+};

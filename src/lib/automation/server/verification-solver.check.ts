@@ -1,0 +1,469 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  MAX_SOLVE_ATTEMPTS,
+  solveVerificationChallenge,
+  verificationPlanForContract,
+  type VerificationSolver,
+} from "./verification-solver.ts";
+import type { HumanAssistanceContract } from "../human-assistance.ts";
+
+function contract(overrides: Partial<HumanAssistanceContract> = {}): HumanAssistanceContract {
+  return {
+    schemaVersion: 1,
+    version: 1,
+    stageId: "provider-captcha",
+    title: "Complete the CAPTCHA",
+    targets: [{
+      id: "captcha-input",
+      label: "CAPTCHA input",
+      semanticId: "provider.login.captcha-input",
+      modes: ["click", "type"],
+      rect: { x: 10, y: 20, width: 100, height: 24 },
+    }],
+    contextRegions: [],
+    completion: { mode: "inline", targetIds: ["captcha-input"], status: "pending" },
+    focus: { targetId: "captcha-input", contextRegionIds: [] },
+    ...overrides,
+  };
+}
+
+const image = Buffer.from("challenge-image-bytes");
+
+test("a text-captcha declaration plans a solve", () => {
+  const plan = verificationPlanForContract(contract({
+    challengeKind: "text-captcha",
+    challengeImageRegion: {
+      id: "captcha-image",
+      label: "CAPTCHA image",
+      semanticId: "provider.login.captcha-image",
+      rect: { x: 0, y: 0, width: 200, height: 80 },
+    },
+  }));
+  assert.deepEqual(plan, { kind: "solve", challengeKind: "text-captcha" });
+});
+
+test("an image-selection declaration plans a solve", () => {
+  const plan = verificationPlanForContract(contract({
+    challengeKind: "image-selection",
+    challengeImageRegion: {
+      id: "captcha-image",
+      label: "CAPTCHA image",
+      semanticId: "provider.login.captcha-image",
+      rect: { x: 0, y: 0, width: 200, height: 80 },
+    },
+  }));
+  assert.deepEqual(plan, { kind: "solve", challengeKind: "image-selection" });
+});
+
+test("a checkbox declaration plans a declared click without a solver", () => {
+  const plan = verificationPlanForContract(contract({
+    challengeKind: "checkbox",
+  }));
+  assert.deepEqual(plan, { kind: "click", targetId: "captcha-input" });
+});
+
+test("a solver challenge without an image region is unsolvable", () => {
+  const plan = verificationPlanForContract(contract({
+    challengeKind: "text-captcha",
+  }));
+  assert.deepEqual(plan, { kind: "unsolvable" });
+});
+
+test("a declaration without a challenge kind proceeds", () => {
+  assert.deepEqual(verificationPlanForContract(contract()), { kind: "proceed" });
+  assert.deepEqual(verificationPlanForContract(null), { kind: "proceed" });
+});
+
+test("a confident solve is captured once, solved, and injected", async () => {
+  const captured: Buffer[] = [];
+  const injected: string[] = [];
+  const solver: VerificationSolver = {
+    async solve({ image: received }) {
+      captured.push(received!);
+      return { answer: "A1B2", confidence: 0.95 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async (answer) => {
+      injected.push(answer);
+    },
+  });
+  assert.deepEqual(outcome, { status: "solved" });
+  assert.deepEqual(captured, [image]);
+  assert.deepEqual(injected, ["A1B2"]);
+});
+
+test("a below-threshold answer is withheld and retried", async () => {
+  let captures = 0;
+  const injected: string[] = [];
+  const solver: VerificationSolver = {
+    async solve() {
+      captures += 1;
+      return captures < MAX_SOLVE_ATTEMPTS
+        ? { answer: "LOW", confidence: 0.4 }
+        : { answer: "HIGH", confidence: 0.99 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async (answer) => {
+      injected.push(answer);
+    },
+  });
+  assert.deepEqual(outcome, { status: "solved" });
+  assert.equal(captures, MAX_SOLVE_ATTEMPTS);
+  assert.deepEqual(injected, ["HIGH"]);
+});
+
+test("three withheld attempts exhaust the challenge", async () => {
+  let solves = 0;
+  const injected: string[] = [];
+  const solver: VerificationSolver = {
+    async solve() {
+      solves += 1;
+      return { answer: "LOW", confidence: 0.1 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async (answer) => {
+      injected.push(answer);
+    },
+  });
+  assert.deepEqual(outcome, { status: "exhausted" });
+  assert.equal(solves, MAX_SOLVE_ATTEMPTS);
+  assert.deepEqual(injected, []);
+});
+
+test("an absent challenge stops solving immediately", async () => {
+  let solves = 0;
+  const solver: VerificationSolver = {
+    async solve() {
+      solves += 1;
+      return { answer: "X", confidence: 1 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => null,
+    injectAnswer: async () => {},
+  });
+  assert.deepEqual(outcome, { status: "absent" });
+  assert.equal(solves, 0);
+});
+
+test("a selection answer is injected as the matched click coordinates", async () => {
+  const selections = [
+    { x: 10, y: 20 },
+    { x: 40, y: 50 },
+  ];
+  const injectedSelections: Array<readonly { x: number; y: number }[]> = [];
+  const solver: VerificationSolver = {
+    async solve() {
+      return { selections, confidence: 0.95 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "image-selection",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async () => {
+      throw new Error("text injection must not run for a selection answer");
+    },
+    injectSelections: async (received) => {
+      injectedSelections.push(received);
+    },
+  });
+  assert.deepEqual(outcome, { status: "solved" });
+  assert.deepEqual(injectedSelections, [selections]);
+});
+
+test("a below-threshold selection is withheld and never injected", async () => {
+  let solves = 0;
+  const injectedSelections: Array<readonly { x: number; y: number }[]> = [];
+  const solver: VerificationSolver = {
+    async solve() {
+      solves += 1;
+      return { selections: [{ x: 5, y: 5 }], confidence: 0.2 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "image-selection",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async () => {},
+    injectSelections: async (received) => {
+      injectedSelections.push(received);
+    },
+  });
+  assert.deepEqual(outcome, { status: "exhausted" });
+  assert.equal(solves, MAX_SOLVE_ATTEMPTS);
+  assert.deepEqual(injectedSelections, []);
+});
+
+test("an empty selection set is withheld like a failed attempt", async () => {
+  let solves = 0;
+  const injectedSelections: Array<readonly { x: number; y: number }[]> = [];
+  const solver: VerificationSolver = {
+    async solve() {
+      solves += 1;
+      return { selections: [], confidence: 0.95 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "image-selection",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async () => {},
+    injectSelections: async (received) => {
+      injectedSelections.push(received);
+    },
+  });
+  assert.deepEqual(outcome, { status: "exhausted" });
+  assert.equal(solves, MAX_SOLVE_ATTEMPTS);
+  assert.deepEqual(injectedSelections, []);
+});
+
+test("a selection answer without an injection handler is rejected", async () => {
+  const solver: VerificationSolver = {
+    async solve() {
+      return { selections: [{ x: 1, y: 1 }], confidence: 0.95 };
+    },
+  };
+  await assert.rejects(
+    solveVerificationChallenge({
+      challengeKind: "image-selection",
+      confidenceThreshold: 0.9,
+      solver,
+      captureChallengeImage: async () => image,
+      injectAnswer: async () => {},
+    }),
+    /no selection injection is available/,
+  );
+});
+
+test("solveVerificationChallenge forwards the character set to the solver", async () => {
+  let receivedCharset: unknown;
+  const solver: VerificationSolver = {
+    async solve({ charset }) {
+      receivedCharset = charset;
+      return { answer: "123", confidence: 0.95 };
+    },
+  };
+  await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async () => {},
+    charset: "digits",
+  });
+  assert.equal(receivedCharset, "digits");
+});
+
+test("solveVerificationChallenge forwards the expected answer length", async () => {
+  let receivedLength: unknown;
+  const solver: VerificationSolver = {
+    async solve({ expectedAnswerLength }) {
+      receivedLength = expectedAnswerLength;
+      return { answer: "32770", confidence: 0.964 };
+    },
+  };
+  await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => image,
+    injectAnswer: async () => {},
+    expectedAnswerLength: 5,
+  });
+  assert.equal(receivedLength, 5);
+});
+
+const DDDDOCR_PLAN = [{ recognizer: "ddddocr" }] as const;
+
+test("a declared OCR attempt plan captures once and runs its declared strategy", async () => {
+  let captures = 0;
+  const attempts: Array<{ attempt?: number; strategy?: unknown }> = [];
+  const injected: string[] = [];
+  const solve = (confidence: number) => solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver: {
+      async solve({ attempt, strategy }) {
+        attempts.push({ attempt, strategy });
+        return { answer: "123456", confidence };
+      },
+    },
+    captureChallengeImage: async () => {
+      captures += 1;
+      return image;
+    },
+    injectAnswer: async (answer) => {
+      injected.push(answer);
+    },
+    ocrAttemptPlan: DDDDOCR_PLAN,
+  });
+  assert.deepEqual(await solve(0.1), { status: "exhausted" });
+  assert.equal(captures, 1, "a low-confidence planned attempt is not retried on a new capture");
+  assert.deepEqual(await solve(0.95), { status: "solved" });
+  assert.deepEqual(attempts, [
+    { attempt: 1, strategy: { recognizer: "ddddocr" } },
+    { attempt: 1, strategy: { recognizer: "ddddocr" } },
+  ]);
+  assert.deepEqual(injected, ["123456"]);
+});
+
+test("a planned solve exhausts when its candidate has the wrong length or confidence", async () => {
+  const injected: string[] = [];
+  const solve = (answer: string, confidence: number) => solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    charset: "digits",
+    expectedAnswerLength: 6,
+    confidenceThreshold: 0.9,
+    solver: { solve: async () => ({ answer, confidence }) },
+    captureChallengeImage: async () => image,
+    injectAnswer: async (accepted) => {
+      injected.push(accepted);
+    },
+    ocrAttemptPlan: DDDDOCR_PLAN,
+  });
+  assert.deepEqual(await solve("12345", 0.99), { status: "exhausted" });
+  assert.deepEqual(await solve("12345a", 0.99), { status: "exhausted" });
+  assert.deepEqual(await solve("123456", 0.89), { status: "exhausted" });
+  assert.deepEqual(injected, []);
+});
+
+test("a stale provider capture is withheld after ranking and never injected", async () => {
+  let validations = 0;
+  const injected: string[] = [];
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    charset: "digits",
+    expectedAnswerLength: 6,
+    confidenceThreshold: 0.9,
+    solver: {
+      async solve() {
+        return { answer: "123456", confidence: 0.99 };
+      },
+    },
+    captureChallengeImage: async () => image,
+    validateChallengeImage: async () => {
+      validations += 1;
+      return false;
+    },
+    injectAnswer: async (answer) => {
+      injected.push(answer);
+    },
+    ocrAttemptPlan: DDDDOCR_PLAN,
+  });
+  assert.deepEqual(outcome, { status: "exhausted" });
+  assert.equal(validations, 1);
+  assert.deepEqual(injected, []);
+});
+
+const DDDDOCR = { recognizer: "ddddocr" } as const;
+
+test("a planned solve executes every strategy and injects the most confident answer", async () => {
+  const solvedAttempts: number[] = [];
+  const injected: string[] = [];
+  let captures = 0;
+  const solver: VerificationSolver = {
+    async solve({ attempt }) {
+      solvedAttempts.push(attempt!);
+      return { answer: `${attempt}`.repeat(6), confidence: attempt === 2 ? 0.99 : 0.95 };
+    },
+  };
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    confidenceThreshold: 0.9,
+    solver,
+    captureChallengeImage: async () => {
+      captures += 1;
+      return image;
+    },
+    injectAnswer: async (answer) => { injected.push(answer); },
+    ocrAttemptPlan: [DDDDOCR, DDDDOCR, DDDDOCR],
+  });
+  assert.deepEqual(outcome, { status: "solved" });
+  assert.equal(captures, 1);
+  assert.deepEqual(solvedAttempts, [1, 2, 3]);
+  assert.deepEqual(injected, ["222222"]);
+});
+
+test("a planned solve breaks equal-confidence ties by declaration order", async () => {
+  const injected: string[] = [];
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    charset: "digits",
+    expectedAnswerLength: 6,
+    confidenceThreshold: 0.9,
+    solver: {
+      async solve({ attempt }) {
+        return { answer: attempt === 1 ? "111111" : "222222", confidence: 0.95 };
+      },
+    },
+    captureChallengeImage: async () => image,
+    injectAnswer: async (answer) => { injected.push(answer); },
+    ocrAttemptPlan: [DDDDOCR, DDDDOCR],
+  });
+  assert.deepEqual(outcome, { status: "solved" });
+  assert.deepEqual(injected, ["111111"]);
+});
+
+test("a more confident answer of the wrong shape never displaces a valid one", async () => {
+  const injected: string[] = [];
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    charset: "digits",
+    expectedAnswerLength: 6,
+    confidenceThreshold: 0.9,
+    solver: {
+      async solve({ attempt }) {
+        return attempt === 1 ? { answer: "123456", confidence: 0.92 } : { answer: "12345", confidence: 0.99 };
+      },
+    },
+    captureChallengeImage: async () => image,
+    injectAnswer: async (answer) => { injected.push(answer); },
+    ocrAttemptPlan: [DDDDOCR, DDDDOCR],
+  });
+  assert.deepEqual(outcome, { status: "solved" });
+  assert.deepEqual(injected, ["123456"]);
+});
+
+test("matching answers below the threshold are never submitted", async () => {
+  const injected: string[] = [];
+  const outcome = await solveVerificationChallenge({
+    challengeKind: "text-captcha",
+    charset: "digits",
+    expectedAnswerLength: 4,
+    confidenceThreshold: 0.9,
+    solver: {
+      async solve() {
+        return { answer: "6417", confidence: 0.7 };
+      },
+    },
+    captureChallengeImage: async () => image,
+    injectAnswer: async (answer) => { injected.push(answer); },
+    ocrAttemptPlan: [DDDDOCR, DDDDOCR],
+  });
+  assert.deepEqual(outcome, { status: "exhausted" });
+  assert.deepEqual(injected, []);
+});

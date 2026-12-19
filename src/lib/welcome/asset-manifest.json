@@ -1,0 +1,70 @@
+[
+  {
+    "source": "~/Projects/ob-social-posts/assets/brand/octopusbeak-icon-source.png",
+    "destination": "src/lib/welcome/assets/app-icon.png",
+    "kind": "app-icon",
+    "width": 1254,
+    "height": 1254,
+    "bitDepth": 8,
+    "colorType": 2,
+    "originalBytes": 973559,
+    "finalBytes": 903035,
+    "decodedPixelSha256": "31cd376aa1db4fc8ff04e96ab4e9ddbe1c100f6c984946c4574c21bd3c57da18"
+  },
+  {
+    "source": "~/.pencil/documents/f9aed551-7c26-4bcf-a3a6-95444a3ebc6f/images/site/b2ca0feac6a1cee5.png",
+    "destination": "src/lib/welcome/assets/ink-background.png",
+    "kind": "background",
+    "width": 1536,
+    "height": 960,
+    "bitDepth": 8,
+    "colorType": 6,
+    "originalBytes": 2716719,
+    "finalBytes": 2155279,
+    "decodedPixelSha256": "7f52cd07c4842bf5bf8785b57b6cee7aa0ea2428535415e3db5552328a0aba94"
+  },
+  {
+    "source": "~/Downloads/Curved Arrow Animation.svg",
+    "destination": "src/lib/welcome/assets/curved-arrow-animation.svg",
+    "kind": "illustration",
+    "originalBytes": 10220,
+    "finalBytes": 10213,
+    "contentSha256": "e9e8f9a5b04263856965c9a79c97f4a69f1b4d9b6ce35b35e60204e0999ecbf4"
+  },
+  {
+    "source": "~/.pencil/documents/f9aed551-7c26-4bcf-a3a6-95444a3ebc6f/images/welcome/tVIHe.png",
+    "destination": "src/lib/welcome/assets/screenshots/01-overview.png",
+    "kind": "screenshot",
+    "width": 2138,
+    "height": 2199,
+    "bitDepth": 8,
+    "colorType": 6,
+    "originalBytes": 400068,
+    "finalBytes": 392754,
+    "decodedPixelSha256": "cc16f9430797f1a310366c8ea6ebff8bc53e67401b12f9e9cdb70c6297263364"
+  },
+  {
+    "source": "~/.pencil/documents/f9aed551-7c26-4bcf-a3a6-95444a3ebc6f/images/welcome/fSqDk.png",
+    "destination": "src/lib/welcome/assets/screenshots/04-asset.png",
+    "kind": "screenshot",
+    "width": 2138,
+    "height": 1350,
+    "bitDepth": 8,
+    "colorType": 6,
+    "originalBytes": 258956,
+    "finalBytes": 253590,
+    "decodedPixelSha256": "5b82e720c0b1983d13106438b79eab3b9b24867995a6276872d4606981e1906e"
+  },
+  {
+    "source": "~/.pencil/documents/f9aed551-7c26-4bcf-a3a6-95444a3ebc6f/images/welcome/c7mU4.png",
+    "destination": "src/lib/welcome/assets/screenshots/08-spending.png",
+    "kind": "screenshot",
+    "width": 2138,
+    "height": 3239,
+    "bitDepth": 8,
+    "colorType": 6,
+    "originalBytes": 726068,
+    "finalBytes": 719842,
+    "decodedPixelSha256": "484a8e5fe7916d791df753370966b57edb88cc7f595eeb1da1a63f0fa3230051"
+  }
+]

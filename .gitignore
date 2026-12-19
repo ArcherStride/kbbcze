@@ -1,0 +1,29 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+node_modules/
+node_modules
+.svelte-kit/
+build/
+/build-electron/
+out/
+/reports/
+.env
+/.env.local
+/settings.json
+/credentials.json
+downloads/
+data/
+.superpowers/
+.worktrees/
+.impeccable/
+
+# Libretto runtime state. Keep config/skills if setup creates them.
+.libretto/sessions/
+.libretto/profiles/
+
+# Local design prototypes and visual QA artifacts.
+design-qa.md
+/prototypes/
+/qa/
+
+# Codebase knowledge graph artifacts.
+/.codebase-memory/

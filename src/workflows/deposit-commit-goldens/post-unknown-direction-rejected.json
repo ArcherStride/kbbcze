@@ -1,0 +1,61 @@
+{
+  "error": "Post domestic deposit financial admission failed: row-direction-unknown, amount-invalid",
+  "executions": [],
+  "events": [
+    {
+      "stage": "preparation",
+      "outcome": "completed",
+      "code": "input-validated"
+    },
+    {
+      "stage": "authentication",
+      "outcome": "started",
+      "code": "authentication-started"
+    },
+    {
+      "stage": "authentication",
+      "outcome": "completed",
+      "code": "authentication-completed"
+    },
+    {
+      "stage": "collection",
+      "outcome": "started",
+      "code": "deposit-collection-started",
+      "counts": {
+        "activity": "query",
+        "statementType": "deposit"
+      }
+    },
+    {
+      "stage": "validation",
+      "outcome": "advanced",
+      "code": "source-validation-completed",
+      "counts": {
+        "completed": 1,
+        "total": 2
+      }
+    },
+    {
+      "stage": "validation",
+      "outcome": "advanced",
+      "code": "source-validation-completed",
+      "counts": {
+        "completed": 2,
+        "total": 2
+      }
+    },
+    {
+      "stage": "validation",
+      "outcome": "failed",
+      "code": "source-validation-rejected"
+    },
+    {
+      "stage": "validation",
+      "outcome": "failed",
+      "code": "deposit-source-validation-rejected",
+      "counts": {
+        "statementType": "deposit"
+      }
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+#!/usr/bin/env node
+
+import { execFileSync } from "node:child_process";
+
+function git(args) {
+  return execFileSync("git", args, { encoding: "utf8" });
+}
+
+function runGitleaks() {
+  if (process.env.SKIP_GITLEAKS === "1") return;
+
+  try {
+    execFileSync("gitleaks", [
+      "git",
+      "--pre-commit",
+      "--redact",
+      "--staged",
+      "--verbose",
+      "--config",
+      ".gitleaks.toml",
+    ], { stdio: "inherit" });
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      console.error("privacy-check failed: gitleaks is not installed. Install it with `brew install gitleaks`.");
+    }
+    process.exit(error.status ?? 1);
+  }
+}
+
+function mask(value) {
+  return value.length <= 8
+    ? "*".repeat(value.length)
+    : `${value.slice(0, 4)}${"*".repeat(Math.min(8, value.length - 8))}${value.slice(-4)}`;
+}
+
+const findings = [];
+runGitleaks();
+
+const allowedPrivacyFindings = new Set([
+  "src/lib/shared-ledger/server/mock-data.ts:127: long account-like number 0132****8900",
+  "src/lib/shared-ledger/server/mock-data.ts:142: long account-like number 0132****8900",
+  "src/lib/shared-ledger/server/mock-data.ts:160: long account-like number 9988**6600",
+  "src/lib/shared-ledger/server/mock-data.ts:176: long account-like number 9988**6600",
+]);
+
+function addFinding(finding) {
+  if (!allowedPrivacyFindings.has(finding)) findings.push(finding);
+}
+
+const staged = git(["diff", "--cached", "--name-only", "--diff-filter=ACMR"])
+  .split("\n")
+  .filter(Boolean);
+
+if (staged.includes(".env")) {
+  addFinding(".env is staged; unstage it with `git restore --staged .env`.");
+}
+
+const taiwanId = /\b[A-Z][12]\d{8}\b/g;
+const longNumber = /\b\d{10,19}\b/g;
+const accountContext =
+  /\b(account(?:name|number|no|id)?|acct|card(?:number|no)?|loan|customer(?:id|no)?|cust(?:id|no)|user[_-]?id)\b/i;
+const timestampContext = /\b(timestamp|created_?at|updated_?at|imported_?at|date|time)\b/i;
+
+for (const file of staged) {
+  let content;
+  try {
+    content = git(["show", `:${file}`]);
+  } catch {
+    continue;
+  }
+  if (content.includes("\0")) continue;
+
+  const lines = content.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    for (const match of line.matchAll(taiwanId)) {
+      addFinding(`${file}:${index + 1}: Taiwan ID-like value ${mask(match[0])}`);
+    }
+
+    for (const match of line.matchAll(longNumber)) {
+      if (!accountContext.test(line)) continue;
+      if (timestampContext.test(line)) continue;
+      addFinding(`${file}:${index + 1}: long account-like number ${mask(match[0])}`);
+    }
+  }
+}
+
+if (findings.length) {
+  console.error("privacy-check failed:");
+  for (const finding of findings) console.error(`- ${finding}`);
+  process.exit(1);
+}

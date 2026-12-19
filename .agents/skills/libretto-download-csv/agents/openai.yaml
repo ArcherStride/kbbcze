@@ -1,0 +1,5 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+interface:
+  display_name: "Libretto Download CSV"
+  short_description: "Convert workflow downloads to CSV"
+  default_prompt: "Use $libretto-download-csv to add CSV conversion for a Libretto workflow download."

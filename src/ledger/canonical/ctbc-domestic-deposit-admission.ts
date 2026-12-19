@@ -1,0 +1,736 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { isCalendarDay } from "../../lib/time/calendar-date.ts";
+import { isTaipeiInstant } from "../../lib/time/timezone.ts";
+import { canonicalDigest } from "./canonical-digest.ts";
+import { combineDomesticDepositDescription } from "./domestic-deposit-description.ts";
+import type { CanonicalSourceEvidence } from "./canonical-source-evidence.ts";
+import {
+  assignCanonicalFinancialDepositOccurrenceGroups,
+  admitCanonicalFinancialDepositCapture,
+  type CanonicalFinancialDepositRecord,
+} from "./canonical-financial-deposit-admission.ts";
+import { DepositAdmissionRefused, type DepositVerdict } from "./deposit-verdict.ts";
+import {
+  CTBC_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_ROUTE,
+  CTBC_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_VERSION,
+  CTBC_HUMAN_ATTESTED_V1_MANIFEST,
+  ctbcHumanAttestedIdentityEpochKey,
+  isCtbcHumanAttestedV1Manifest,
+  type CtbcHumanAttestedV1Manifest,
+} from "./ctbc-human-attestation-contract.ts";
+
+export const CTBC_DOMESTIC_DEPOSIT_EVIDENCE_VERSION =
+  "capture-evidence-v2" as const;
+export const CTBC_DOMESTIC_DEPOSIT_SOURCE_ROUTE =
+  "ctbc/domestic-deposit/capture-evidence-v2" as const;
+export const CTBC_DOMESTIC_DEPOSIT_SOURCE_RULE_VERSION =
+  CTBC_DOMESTIC_DEPOSIT_SOURCE_ROUTE;
+export const CTBC_DOMESTIC_DEPOSIT_SOURCE_RECORD_KIND =
+  "ctbc-domestic-deposit-row-v2" as const;
+export const CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY =
+  CTBC_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_ROUTE;
+export const CTBC_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION =
+  CTBC_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_VERSION;
+export const CTBC_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_READINESS =
+  "canonical-human-attested" as const;
+export const CTBC_DOMESTIC_DEPOSIT_FINANCIAL_COMPLETENESS_BASIS =
+  "all-visible-ranges-terminal-next-key-empty" as const;
+
+export type CtbcDomesticDepositCaptureRow = {
+  rowOrdinal: number;
+  values: string[];
+};
+export type CtbcDomesticDepositCaptureResponse = {
+  rangeOrdinal: number;
+  startDate: string;
+  endDate: string;
+  code: "0000" | "9201";
+  rows: CtbcDomesticDepositCaptureRow[];
+  nextKey: string | null;
+  terminal: boolean;
+  responseShape: {
+    hasRsData: boolean;
+    rsDataKind: "object" | "null" | "other";
+    hasDetailList: boolean;
+    detailListIsArray: boolean;
+    detailListRowCount: number | null;
+    nextKeyPresent: boolean;
+  };
+};
+export type CtbcDomesticDepositCaptureEvidence = {
+  evidenceVersion: typeof CTBC_DOMESTIC_DEPOSIT_EVIDENCE_VERSION;
+  source: "ctbc";
+  product: "domestic-deposit";
+  providerGuaranteed: false;
+  observedAt: string;
+  account: {
+    accountId: string;
+    accountNumber?: CtbcDomesticDepositAccountNumberEvidence;
+  };
+  queryRange: { startDate: string; endDate: string };
+  responses: CtbcDomesticDepositCaptureResponse[];
+  provenance: {
+    source: "ctbc-ebmw-qu002-011-natural-response";
+    rangeInventorySource: "ctbc-ebmw-qu002-010-dateRanges";
+    expectedRangeCount: number;
+    responseBodyRetained: false;
+    authority: "personal-main";
+  };
+};
+
+export const CTBC_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION =
+  "ctbc/domestic-deposit/account-number-v1" as const;
+
+export type CtbcDomesticDepositAccountNumberEvidence = Readonly<{
+  value: string;
+  kind: "depository-account";
+  evidenceVersion: typeof CTBC_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION;
+  sourceField: "accountInfoList.accountId";
+}>;
+
+export function deriveCtbcDomesticDepositAccountNumberEvidence(
+  accountId: string,
+): CtbcDomesticDepositAccountNumberEvidence | null {
+  const value = accountId.trim().normalize("NFKC");
+  if (!/^\d{6,24}$/.test(value)) return null;
+  return {
+    value,
+    kind: "depository-account",
+    evidenceVersion: CTBC_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION,
+    sourceField: "accountInfoList.accountId",
+  };
+}
+export type CtbcDomesticDepositValidatedEvidence =
+  CtbcDomesticDepositCaptureEvidence & {
+    readonly __ctbcDomesticDepositValidated: unique symbol;
+  };
+export type CtbcDomesticDepositCaptureAdmission =
+  | {
+      status: "admissible";
+      capture: CtbcDomesticDepositValidatedEvidence;
+      diagnostics: readonly string[];
+    }
+  | { status: "rejected"; capture: null; diagnostics: readonly string[] };
+
+const VALIDATED = new WeakSet<object>();
+const SLASH_DATE = /^\d{4}\/\d{2}\/\d{2}$/;
+const LOCAL_SECOND = /^\d{2}:\d{2}:\d{2}$/;
+
+function cell(value: string): string {
+  return value
+    .replace(/[\u00a0\u3000]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+function validDate(value: string): boolean {
+  if (!SLASH_DATE.test(value)) return false;
+  const [y, m, d] = value.split("/").map(Number);
+  return isCalendarDay(y!, m!, d!);
+}
+function nextDate(value: string): string | null {
+  if (!validDate(value)) return null;
+  const [year, month, day] = value.split("/").map(Number);
+  const next = new Date(Date.UTC(year!, month! - 1, day! + 1));
+  return `${String(next.getUTCFullYear()).padStart(4, "0")}/${String(
+    next.getUTCMonth() + 1,
+  ).padStart(2, "0")}/${String(next.getUTCDate()).padStart(2, "0")}`;
+}
+function rangesCoverQueryWithoutOverlap(
+  start: string,
+  end: string,
+  responses: readonly CtbcDomesticDepositCaptureResponse[],
+): boolean {
+  const ranges = [...responses].sort((left, right) =>
+    left.startDate.localeCompare(right.startDate) ||
+    left.endDate.localeCompare(right.endDate),
+  );
+  if (!ranges.length || ranges[0]?.startDate !== start || ranges.at(-1)?.endDate !== end)
+    return false;
+  for (let index = 1; index < ranges.length; index += 1) {
+    const prior = ranges[index - 1]!;
+    const current = ranges[index]!;
+    if (nextDate(prior.endDate) !== current.startDate) return false;
+  }
+  return true;
+}
+function validTime(value: string): boolean {
+  if (!LOCAL_SECOND.test(value)) return false;
+  const [h, m, s] = value.split(":").map(Number);
+  return h! < 24 && m! < 60 && s! < 60;
+}
+function amountClass(value: string): "zero" | "nonzero" | "invalid" {
+  const normalized = cell(value).replace(/,/g, "");
+  if (!/^\d+(?:\.\d+)?$/.test(normalized)) return "invalid";
+  return Number(normalized) === 0 ? "zero" : "nonzero";
+}
+function cancellationMarker(values: readonly string[]): boolean {
+  return /(?:沖正|沖銷|取消|更正|撤銷|reversal|reverse|cancel)/iu.test(
+    values.join(" "),
+  );
+}
+
+export function admitCtbcDomesticDepositCaptureEvidence(
+  value: unknown,
+): CtbcDomesticDepositCaptureAdmission {
+  const diagnostics: string[] = [];
+  const capture =
+    value && typeof value === "object"
+      ? (value as Partial<CtbcDomesticDepositCaptureEvidence>)
+      : null;
+  if (
+    capture?.evidenceVersion !== CTBC_DOMESTIC_DEPOSIT_EVIDENCE_VERSION ||
+    capture.source !== "ctbc" ||
+    capture.product !== "domestic-deposit" ||
+    capture.providerGuaranteed !== false
+  )
+    diagnostics.push("contract-invalid");
+  if (!isTaipeiInstant(capture?.observedAt)) diagnostics.push("observed-at-invalid");
+  if (
+    typeof capture?.account?.accountId !== "string" ||
+    !cell(capture.account.accountId)
+  )
+    diagnostics.push("account-invalid");
+  const accountNumber = capture?.account?.accountNumber;
+  if (
+    accountNumber !== undefined &&
+    (accountNumber === null ||
+      typeof accountNumber !== "object" ||
+      accountNumber.kind !== "depository-account" ||
+      accountNumber.evidenceVersion !==
+        CTBC_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION ||
+      accountNumber.sourceField !== "accountInfoList.accountId" ||
+      typeof accountNumber.value !== "string" ||
+      !/^\d{6,24}$/.test(accountNumber.value) ||
+      accountNumber.value !== capture?.account?.accountId)
+  )
+    diagnostics.push("account-number-evidence-invalid");
+  const start = capture?.queryRange?.startDate;
+  const end = capture?.queryRange?.endDate;
+  if (
+    typeof start !== "string" ||
+    typeof end !== "string" ||
+    !validDate(start) ||
+    !validDate(end) ||
+    start > end
+  )
+    diagnostics.push("query-range-invalid");
+  const responses = capture?.responses;
+  if (!Array.isArray(responses) || responses.length === 0)
+    diagnostics.push("responses-invalid");
+  else
+    for (const [rangeOrdinal, response] of responses.entries()) {
+      if (!response || typeof response !== "object") {
+        diagnostics.push("response-invalid");
+        continue;
+      }
+      if (response.rangeOrdinal !== rangeOrdinal)
+        diagnostics.push("range-order-invalid");
+      if (
+        !validDate(response.startDate) ||
+        !validDate(response.endDate) ||
+        response.startDate > response.endDate
+      )
+        diagnostics.push("response-range-invalid");
+      if (response.code !== "0000" && response.code !== "9201")
+        diagnostics.push("response-code-invalid");
+      if (
+        typeof response.terminal !== "boolean" ||
+        (response.terminal && response.nextKey !== null) ||
+        (!response.terminal &&
+          (typeof response.nextKey !== "string" || !response.nextKey.trim()))
+      )
+        diagnostics.push("pagination-state-invalid");
+      if (!Array.isArray(response.rows)) {
+        diagnostics.push("rows-invalid");
+        continue;
+      }
+      const shape = response.responseShape;
+      const shapeStructurallyValid =
+        shape &&
+        typeof shape.hasRsData === "boolean" &&
+        (shape.rsDataKind === "object" ||
+          shape.rsDataKind === "null" ||
+          shape.rsDataKind === "other") &&
+        typeof shape.hasDetailList === "boolean" &&
+        typeof shape.detailListIsArray === "boolean" &&
+        (shape.detailListRowCount === null ||
+          (Number.isInteger(shape.detailListRowCount) &&
+            shape.detailListRowCount >= 0)) &&
+        typeof shape.nextKeyPresent === "boolean";
+      if (!shapeStructurallyValid) {
+        diagnostics.push("response-shape-invalid");
+      } else {
+        if (shape.nextKeyPresent !== (response.nextKey !== null))
+          diagnostics.push("response-next-key-evidence-conflict");
+        if (response.code === "9201") {
+          if (
+            !shape.hasRsData ||
+            shape.rsDataKind !== "null" ||
+            shape.hasDetailList ||
+            shape.detailListIsArray ||
+            shape.detailListRowCount !== null ||
+            shape.nextKeyPresent
+          )
+            diagnostics.push("provider-no-data-shape-invalid");
+        } else if (
+          !shape.hasRsData ||
+          shape.rsDataKind !== "object" ||
+          !shape.hasDetailList ||
+          !shape.detailListIsArray ||
+          shape.detailListRowCount !== response.rows.length
+        ) {
+          diagnostics.push("provider-success-shape-invalid");
+        }
+        if (
+          response.code === "0000" &&
+          response.rows.length === 0 &&
+          (!response.terminal || shape.nextKeyPresent)
+        )
+          diagnostics.push("provider-success-empty-not-terminal");
+      }
+      if (response.code === "9201" && response.rows.length !== 0)
+        diagnostics.push("response-row-conflict");
+      for (const [rowOrdinal, row] of response.rows.entries()) {
+        if (row?.rowOrdinal !== rowOrdinal)
+          diagnostics.push("row-order-invalid");
+        if (
+          !Array.isArray(row?.values) ||
+          row.values.length !== 8 ||
+          row.values.some((item) => typeof item !== "string")
+        )
+          diagnostics.push("row-shape-invalid");
+      }
+    }
+  if (
+    Array.isArray(responses) &&
+    typeof start === "string" &&
+    typeof end === "string" &&
+    !rangesCoverQueryWithoutOverlap(start, end, responses)
+  )
+    diagnostics.push("query-range-coverage-unproven");
+  if (
+    capture?.provenance?.source !== "ctbc-ebmw-qu002-011-natural-response" ||
+    capture?.provenance?.rangeInventorySource !==
+      "ctbc-ebmw-qu002-010-dateRanges" ||
+    !Number.isInteger(capture?.provenance?.expectedRangeCount) ||
+    (capture?.provenance?.expectedRangeCount ?? 0) <= 0 ||
+    capture?.provenance?.expectedRangeCount !== responses?.length ||
+    capture?.provenance?.responseBodyRetained !== false ||
+    capture?.provenance?.authority !== "personal-main"
+  )
+    diagnostics.push("provenance-invalid");
+  const unique = [...new Set(diagnostics)];
+  if (unique.length)
+    return { status: "rejected", capture: null, diagnostics: unique };
+  VALIDATED.add(value as object);
+  return {
+    status: "admissible",
+    capture: value as CtbcDomesticDepositValidatedEvidence,
+    diagnostics: [],
+  };
+}
+
+export function isAdmittedCtbcDomesticDepositCaptureEvidence(
+  value: unknown,
+): value is CtbcDomesticDepositValidatedEvidence {
+  return value !== null && typeof value === "object" && VALIDATED.has(value);
+}
+
+export function createCtbcDomesticDepositSourceEvidence(
+  capture: CtbcDomesticDepositValidatedEvidence,
+  captureId: string,
+): CanonicalSourceEvidence {
+  if (!isAdmittedCtbcDomesticDepositCaptureEvidence(capture))
+    throw new Error("CTBC source evidence requires structural admission.");
+  if (!captureId.trim())
+    throw new Error("CTBC source evidence capture ID is required.");
+  const account = cell(capture.account.accountId);
+  const subjectDigest = canonicalDigest("ctbc-source-subject-v1", account);
+  const allTerminal = capture.responses.every(
+    (page) => page.terminal && page.nextKey === null,
+  );
+  const allNoData = capture.responses.every((page) => page.code === "9201");
+  return {
+    captureId: captureId.trim(),
+    integrationNamespace: "ctbc",
+    sourceConnectionKey: canonicalDigest("ctbc-source-connection-v1", "personal-main"),
+    identityEpoch: canonicalDigest(
+      "ctbc-source-identity-epoch-v1",
+      CTBC_DOMESTIC_DEPOSIT_EVIDENCE_VERSION,
+    ),
+    stream: "domestic-deposit",
+    recordKind: CTBC_DOMESTIC_DEPOSIT_SOURCE_RECORD_KIND,
+    routeKey: CTBC_DOMESTIC_DEPOSIT_SOURCE_ROUTE,
+    contractVersion: CTBC_DOMESTIC_DEPOSIT_EVIDENCE_VERSION,
+    subjectDigest,
+    observedAt: capture.observedAt,
+    accountNumber: capture.account.accountNumber ?? null,
+    scope: {
+      startDate: capture.queryRange.startDate.replaceAll("/", ""),
+      endDate: capture.queryRange.endDate.replaceAll("/", ""),
+      kind: "bounded-range",
+      completeness: allTerminal ? "complete-range" : "single-page",
+      ruleVersion: CTBC_DOMESTIC_DEPOSIT_SOURCE_RULE_VERSION,
+      ...(allTerminal && allNoData
+        ? { absenceAuthority: "provider-explicit-no-data" as const }
+        : {}),
+    },
+    pages: capture.responses.map((response, index) => ({
+      pageOrdinal: response.rangeOrdinal,
+      responseCode: "200",
+      rowCount: response.rows.length,
+      terminal: index === capture.responses.length - 1,
+      metadata: {
+        rangeStart: response.startDate,
+        rangeEnd: response.endDate,
+        nextKeyState: response.nextKey === null ? "empty" : "present",
+        providerTerminal: response.terminal,
+        providerCode: response.code,
+        providerExplicitNoData: response.code === "9201",
+        providerSuccessEmpty:
+          response.code === "0000" && response.rows.length === 0,
+        responseShape: response.responseShape,
+      },
+    })),
+    records: capture.responses.flatMap((response) =>
+      response.rows.map((row) => {
+        const cells = row.values.map(cell);
+        const rowDigest = canonicalDigest(
+          "ctbc-source-row-v1",
+          String(response.rangeOrdinal),
+          String(row.rowOrdinal),
+          ...cells,
+        );
+        return {
+          occurrenceKey: canonicalDigest(
+            "ctbc-source-occurrence-v1",
+            subjectDigest,
+            String(response.rangeOrdinal),
+            String(row.rowOrdinal),
+            rowDigest,
+          ),
+          collisionKey: canonicalDigest(
+            "ctbc-source-collision-v1",
+            subjectDigest,
+            rowDigest,
+          ),
+          providerKey: rowDigest,
+          contentHash: canonicalDigest("ctbc-source-content-v1", rowDigest),
+          compact: {
+            evidenceVersion: capture.evidenceVersion,
+            rangeOrdinal: response.rangeOrdinal,
+            rowOrdinal: row.rowOrdinal,
+            rowDigest,
+            columnCount: cells.length,
+            accountingDateShape: validDate(cells[0]!) ? "slash-date" : "other",
+            transactionDateShape: validDate(cells[1]!) ? "slash-date" : "other",
+            transactionTimeShape: validTime(cells[2]!)
+              ? "local-second"
+              : "other",
+            outflowAmountClass: amountClass(cells[4]!),
+            inflowAmountClass: amountClass(cells[5]!),
+            providerGuaranteed: false,
+            canonicalAdmission: "blocked",
+            sourceStage: "source-only",
+          },
+        };
+      }),
+    ),
+  };
+}
+
+
+export type CtbcDomesticDepositFinancialAdmissionInput = {
+  capture: CtbcDomesticDepositValidatedEvidence;
+  captureId: string;
+  /** The capture id of the source evidence committed when every response has no rows. */
+  sourceCaptureId: string;
+  humanAttestation?: CtbcHumanAttestedV1Manifest;
+};
+
+const CTBC_DEPOSIT = "CTBC domestic deposit";
+function financialAmount(
+  value: string,
+  allowZero = false,
+): { coefficient: string; scale: number } | null {
+  const normalized = cell(value).replace(/,/g, "");
+  if (!/^\d+(?:\.\d+)?$/.test(normalized)) return null;
+  const [whole = "", fraction = ""] = normalized.split(".");
+  const coefficient = `${whole}${fraction}`.replace(/^0+(?=\d)/, "") || "0";
+  if (!allowZero && BigInt(coefficient) === 0n) return null;
+  return { coefficient, scale: fraction.length };
+}
+function isoDate(value: string): string | null {
+  return validDate(cell(value)) ? cell(value).replaceAll("/", "-") : null;
+}
+function financialRecord(
+  subjectDigest: string,
+  response: CtbcDomesticDepositCaptureResponse,
+  row: CtbcDomesticDepositCaptureRow,
+): { record: CanonicalFinancialDepositRecord | null; diagnostics: string[] } {
+  const diagnostics: string[] = [];
+  const cells = row.values.map(cell);
+  const accountingDate = isoDate(cells[0] ?? "");
+  const transactionDate = isoDate(cells[1] ?? "");
+  const transactionTime = cells[2] ?? "";
+  if (!accountingDate) diagnostics.push("accounting-date-invalid");
+  if (!transactionDate) diagnostics.push("transaction-date-invalid");
+  if (!validTime(transactionTime)) diagnostics.push("transaction-time-invalid");
+  const outflowClass = amountClass(cells[4] ?? "");
+  const inflowClass = amountClass(cells[5] ?? "");
+  const direction =
+    outflowClass === "nonzero" && inflowClass === "zero"
+      ? "outflow"
+      : outflowClass === "zero" && inflowClass === "nonzero"
+        ? "inflow"
+        : null;
+  if (!direction) diagnostics.push("amount-direction-invalid");
+  if (cancellationMarker([cells[3] ?? "", cells[7] ?? ""]))
+    diagnostics.push("cancellation-unsupported");
+  const amount = direction
+    ? financialAmount(cells[direction === "outflow" ? 4 : 5] ?? "")
+    : null;
+  const balanceAfter = financialAmount(cells[6] ?? "", true);
+  if (!balanceAfter) diagnostics.push("balance-invalid");
+  if (
+    !accountingDate ||
+    !transactionDate ||
+    !validTime(transactionTime) ||
+    !direction ||
+    !amount ||
+    !balanceAfter ||
+    diagnostics.includes("cancellation-unsupported")
+  )
+    return { record: null, diagnostics };
+  const epochMilliseconds = Date.parse(
+    `${transactionDate}T${transactionTime}+08:00`,
+  );
+  if (!Number.isSafeInteger(epochMilliseconds))
+    return {
+      record: null,
+      diagnostics: [...diagnostics, "effective-time-invalid"],
+    };
+  const description = cells[3] ?? "";
+  const note = cells[7] ?? "";
+  const displayDescription = combineDomesticDepositDescription(description, note);
+  const core = canonicalDigest(
+    "ctbc-observed-composite-fence-v1",
+    subjectDigest,
+    accountingDate,
+    transactionDate,
+    transactionTime,
+    direction,
+    amount.coefficient,
+    String(amount.scale),
+    balanceAfter.coefficient,
+    String(balanceAfter.scale),
+  );
+  const occurrenceKey = canonicalDigest("ctbc-observed-composite-occurrence-v1", core, description, note);
+  return {
+    diagnostics,
+    record: {
+      occurrenceKey,
+      collisionKey: core,
+      providerKey: core,
+      contentHash: canonicalDigest("ctbc-observed-content-v1", ...cells),
+      sequenceLexeme: `${response.rangeOrdinal}:${row.rowOrdinal}`,
+      compactJson: JSON.stringify({
+        evidenceVersion: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+        subjectDigest,
+        accountingDate,
+        transactionDate,
+        transactionTime,
+        direction,
+        amount,
+        balanceAfter,
+        descriptionDigest: canonicalDigest("ctbc-description-v1", description),
+        noteDigest: canonicalDigest("ctbc-note-v1", note),
+        providerGuaranteed: false,
+      }),
+      amount,
+      balanceAfter,
+      currency: "TWD",
+      description: displayDescription,
+      direction,
+      sourceTime: {
+        localDate: transactionDate,
+        localTime: transactionTime,
+        timeZone: "Asia/Taipei",
+        epochMilliseconds,
+      },
+      effectiveOn: accountingDate,
+      transactionDateTimeLocal: `${transactionDate}T${transactionTime}`,
+    },
+  };
+}
+
+export function admitCtbcDomesticDepositFinancialCapture(
+  input: CtbcDomesticDepositFinancialAdmissionInput,
+): DepositVerdict {
+  const diagnostics: string[] = [];
+  if (!input || typeof input !== "object")
+    throw new DepositAdmissionRefused(CTBC_DEPOSIT, ["capture-missing"]);
+  if (input.capture.responses.every((response) => response.rows.length === 0))
+    return { sourceOnly: createCtbcDomesticDepositSourceEvidence(input.capture, input.sourceCaptureId) };
+  if (!isAdmittedCtbcDomesticDepositCaptureEvidence(input.capture))
+    diagnostics.push("runtime-evidence-brand-missing");
+  if (!input.captureId?.trim()) diagnostics.push("scope-invalid");
+  if (!input.humanAttestation) diagnostics.push("human-attestation-missing");
+  else if (!isCtbcHumanAttestedV1Manifest(input.humanAttestation))
+    diagnostics.push("human-attestation-mismatch");
+  if (!isAdmittedCtbcDomesticDepositCaptureEvidence(input.capture))
+    throw new DepositAdmissionRefused(CTBC_DEPOSIT, [...new Set(diagnostics)]);
+  const complete = input.capture.responses.every(
+    (response) => response.terminal && response.nextKey === null,
+  );
+  if (!complete) diagnostics.push("terminal-completeness-unproven");
+  const allNoData = input.capture.responses.every(
+    (response) => response.code === "9201" && response.rows.length === 0,
+  );
+  const anyNoData = input.capture.responses.some(
+    (response) => response.code === "9201",
+  );
+  if (
+    anyNoData &&
+    !allNoData &&
+    input.capture.responses.every((response) => response.rows.length === 0)
+  )
+    diagnostics.push("absence-authority-mixed");
+  const subjectDigest = canonicalDigest(
+    "ctbc-source-subject-v1",
+    cell(input.capture.account.accountId),
+  );
+  const records: CanonicalFinancialDepositRecord[] = [];
+  for (const response of input.capture.responses)
+    for (const row of response.rows) {
+      const result = financialRecord(subjectDigest, response, row);
+      diagnostics.push(...result.diagnostics);
+      if (!result.record) continue;
+      records.push(result.record);
+    }
+  if (!allNoData && records.length === 0)
+    diagnostics.push("nonempty-financial-record-required");
+  const unique = [...new Set(diagnostics)];
+  if (unique.length) throw new DepositAdmissionRefused(CTBC_DEPOSIT, unique);
+  const startDate = input.capture.queryRange.startDate.replaceAll("/", "-");
+  const endDate = input.capture.queryRange.endDate.replaceAll("/", "-");
+  const contractFingerprint = canonicalDigest(
+    "ctbc-contract-v1",
+    CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+    CTBC_HUMAN_ATTESTED_V1_MANIFEST.provenance.attestationContractFingerprint,
+  );
+  let occurrenceGroups;
+  try {
+    occurrenceGroups = assignCanonicalFinancialDepositOccurrenceGroups({
+      rows: records.map((record) => ({ record, partitionDate: record.effectiveOn })),
+      scopeKey: canonicalDigest(
+        "ctbc-domestic-deposit-occurrence-scope-v1",
+        subjectDigest,
+        CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+        CTBC_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+      ),
+      startDate,
+      endDate,
+      contractVersion: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+      complete,
+    });
+  } catch (error) {
+    throw new DepositAdmissionRefused(
+      CTBC_DEPOSIT,
+      [error instanceof Error ? error.message : "occurrence-group-assignment-failed"],
+      { cause: error },
+    );
+  }
+  return {
+    capture: admitCanonicalFinancialDepositCapture({
+      captureId: input.captureId.trim(),
+      authorityRoute: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      contractVersion: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+      identity: {
+        integrationNamespace: "ctbc",
+        sourceConnectionKey: canonicalDigest(
+          "ctbc-source-connection-v1",
+          "personal-main",
+        ),
+        identityEpochKey: ctbcHumanAttestedIdentityEpochKey(
+          input.humanAttestation ?? CTBC_HUMAN_ATTESTED_V1_MANIFEST,
+        ),
+        stream: "domestic-deposit",
+        recordKind: "ctbc-domestic-deposit",
+        subjectDigest,
+        accountNo: input.capture.account.accountId,
+        ...(input.capture.account.accountNumber
+          ? { accountNumber: input.capture.account.accountNumber }
+          : {}),
+        accountType: "depository",
+        currency: "TWD",
+      },
+      observedAt: input.capture.observedAt,
+      scope: {
+        startDate,
+        endDate,
+        scopeKind: "bounded-range",
+        completeness: "complete-range",
+        completenessBasis: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_COMPLETENESS_BASIS,
+        completenessRuleVersion: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+        absenceAuthority: allNoData ? "provider-explicit-no-data" : null,
+        contractFingerprint,
+        preflightFingerprint: canonicalDigest(
+          "ctbc-preflight-v1",
+          subjectDigest,
+          startDate,
+          endDate,
+        ),
+        pageCount: input.capture.responses.length,
+        withdrawalPolicy: "never-infer",
+      },
+      semantics: {
+        postingStatus: "posted",
+        postingOrigin: "human-attested",
+        postingBasis: "statement-posted-history",
+        postingRuleVersion: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+        economicStatus: "normal",
+        administrativeState: "active",
+        semanticRuleVersion: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+        effectiveTimeBasis: "accounting",
+        effectiveTimeRuleVersion: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+        timeZone: "Asia/Taipei",
+        timePrecision: "second",
+        timeOrigin: "source_reported",
+        requireBalance: true,
+        providerGuaranteed: false,
+        occurrenceProviderGuaranteed: false,
+      },
+      pages: input.capture.responses.map((response, index) => ({
+        pageOrdinal: response.rangeOrdinal,
+        responseCode: "200",
+        terminal: index === input.capture.responses.length - 1,
+        rowCount: response.rows.length,
+        responseDigest: canonicalDigest(
+          "ctbc-response-v1",
+          String(response.rangeOrdinal),
+          response.code,
+          ...response.rows.flatMap((row) => row.values.map(cell)),
+        ),
+        proofKind: CTBC_DOMESTIC_DEPOSIT_FINANCIAL_COMPLETENESS_BASIS,
+        contractFingerprint,
+        preflightFingerprint: canonicalDigest(
+          "ctbc-preflight-v1",
+          subjectDigest,
+          startDate,
+          endDate,
+        ),
+        metadataJson: JSON.stringify({
+          rangeStart: response.startDate,
+          rangeEnd: response.endDate,
+          nextKeyState: response.nextKey === null ? "empty" : "present",
+          providerCode: response.code,
+          providerTerminal: response.terminal,
+          providerExplicitNoData: response.code === "9201",
+        }),
+      })),
+      records: occurrenceGroups.records,
+      occurrenceGroupCoverage: occurrenceGroups.coverage,
+    }),
+  };
+}

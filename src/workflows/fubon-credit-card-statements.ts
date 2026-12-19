@@ -1,0 +1,2322 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { createHash, randomUUID } from "node:crypto";
+import { errors, type Locator, type Page } from "playwright";
+import { z } from "zod";
+import { fubonCreditCardCommandRequest } from "../ledger/pglite/credit-card-adapters.ts";
+import type { SourceTextPort } from "../lib/automation/source-text.ts";
+import type { WorkflowContext } from "../lib/automation/workflow-executor.ts";
+import type {
+  ProductCollectionHandle,
+  ProductCollectionSummary,
+} from "../lib/automation/product-collection.ts";
+import { fubonIsoCurrency } from "./fubon-currency.ts";
+import {
+  admitFubonCreditCardCapture,
+  buildFubonCreditCardTransactionSourceKey,
+  buildFubonCreditCardStatementEvidenceKey,
+  fubonCanonicalSpineCapture,
+  FUBON_CREDIT_CARD_CAPTURE_CONTRACT,
+  FUBON_STATEMENT_GRID,
+  resolveFubonCreditCardIdentity,
+} from "../ledger/canonical/fubon-credit-card-admission.ts";
+import {
+  statementGridQueryShortfalls,
+  statementGridZeroValueRowCounts,
+  type CreditCardStatementGridShortfall,
+} from "../ledger/canonical/credit-card-query-inventory.ts";
+import type {
+  FubonCreditCardCaptureInput,
+  FubonCreditCardGrid,
+  FubonCreditCardValidatedCapture,
+} from "../ledger/canonical/fubon-credit-card.ts";
+import {
+  normalizeFubonCreditCardPan,
+  type FubonCreditCardPanFingerprintKey,
+} from "../ledger/canonical/fubon-credit-card-pan.ts";
+import {
+  canonicalCreditCardCurrentBalanceIdentity,
+  creditCardCurrentUsedAmountFromLimitAndAvailable,
+  CREDIT_CARD_CURRENT_BALANCE_ROUTE_CONTRACTS,
+  type CreditCardCurrentBalanceCaptureInput,
+  type CreditCardExactAmount,
+} from "../ledger/canonical/credit-card-current-balance-admission.ts";
+import {
+  assembleCurrentCreditCardCapture,
+  CURRENT_CREDIT_CARD_BALANCE_STAGING,
+  issuerAggregateMatching,
+  readCurrentStateSnapshot,
+  type CurrentStateSnapshotDeclaration,
+} from "./current-state-snapshot-capture.ts";
+import { admitCreditCards, stageCanonicalCreditCards, type CurrentUsedCreditCapture } from "./canonical-credit-card-staging.ts";
+import type { ProviderResponse } from "./provider-response.ts";
+import {
+  endsRequestChainFrom,
+  type ProviderWitness,
+} from "./provider-response-reader.ts";
+import { assignOccurrenceSlots } from "../ledger/canonical/occurrence-groups.ts";
+import { hasAttachedLocator } from "./browser-interaction.ts";
+import type { BrowserScope, FrameScope } from "./frame-scope.ts";
+import { fubonEbankSite, type FubonEbankSite, type FubonRoute } from "./fubon-ebank-site.ts";
+import { StatementComponentAbsentError } from "../lib/automation/product-collection.ts";
+import { isCalendarDate } from "../lib/time/calendar-date.ts";
+import { taipeiDate } from "../lib/time/timezone.ts";
+import { collapseSourceWhitespace } from "../lib/automation/source-text.ts";
+import { nextIsoDate } from "./iso-date.ts";
+
+export type FubonStatementPeriodProbe = {
+  periodOffset: number;
+  status: "available" | "no-record" | "temporarily-unavailable";
+  scope: BrowserScope;
+};
+
+type CsvRow = Record<string, string>;
+const fullPanByRow = new WeakMap<object, string>();
+/**
+ * A grid is either the bank's paged table, or the system-message page the
+ * bank serves instead of the unbilled table when a card has no unbilled
+ * transactions. The no-record page carries no paging fields, so none are
+ * recorded for it.
+ */
+type GridState =
+  | {
+      currentPage?: string;
+      currentPageSize?: string;
+      sourceDeclaredRowCount?: number;
+      providerNoRecord?: never;
+    }
+  | {
+      providerNoRecord: true;
+      currentPage?: never;
+      currentPageSize?: never;
+      sourceDeclaredRowCount?: never;
+    };
+type FubonGridKind = FubonCreditCardGrid["kind"];
+type FubonGridTerminalEvidence = FubonCreditCardGrid["terminalEvidence"];
+
+type FubonPreflightGridValue = number | "missing" | "empty" | "non-numeric";
+type FubonPreflightRowCount = number | "missing" | "invalid";
+type CaptureMetadata =
+  | {
+      snapshotMode: "full";
+      captureId: string;
+      capturedAt: string;
+      captureKinds: ["billed", "unbilled"];
+      completenessEvidence: Record<string, unknown>;
+    }
+  | {
+      snapshotMode: "partial";
+      completenessEvidence: Record<string, unknown>;
+    };
+
+const periodOffsetSchema = z.number().int().min(1).max(6);
+const canonicalHumanAttestationSchema = z.object({
+  sourceConnectionKey: z.string().min(3).max(128),
+  identityEpochKey: z.string().min(3).max(128),
+  humanAttestedAccountKey: z.string().min(3).max(128),
+});
+const inputSchema = z.object({
+  periodOffsets: z.array(periodOffsetSchema).min(1).default([1, 2, 3, 4, 5, 6]),
+  statementCardLabels: z.array(z.string()).default([]),
+  unbilledCardNumbers: z.array(z.string()).default([]),
+  canonicalHumanAttestation: canonicalHumanAttestationSchema.optional(),
+});
+const paymentStatusSchema = z.object({
+  statement_period: z.string(),
+  payment_status: z.string(),
+  previous_balance: z.string().optional(),
+  payment_date: z.string().optional(),
+  payment_posting_date: z.string().optional(),
+  payment_amount: z.string().optional(),
+  payment_description: z.string().optional(),
+});
+
+export { inputSchema as fubonCreditCardStatementsInputSchema };
+export type FubonCreditCardStatementsInput = z.infer<typeof inputSchema>;
+export type FubonCreditCardProductInput = FubonCreditCardStatementsInput & Readonly<{
+  panFingerprintKey: FubonCreditCardPanFingerprintKey;
+}>;
+export type FubonCreditCardSourceSnapshot = Readonly<{
+  /** Read only when the current-credit page's own GET was observed. */
+  currentUsedCredit?: readonly FubonCurrentUsedCreditSnapshot[];
+  statementRows: readonly CsvRow[];
+  statementPeriods: readonly string[];
+  summaries: readonly IssuerStatementSummary[];
+  gridStates: readonly GridState[];
+  unavailablePeriodOffsets: readonly number[];
+  unbilledRows: readonly CsvRow[];
+}>;
+type PaymentStatus = z.infer<typeof paymentStatusSchema>;
+type StatementRowsResult = {
+  rows: CsvRow[];
+  summaries: IssuerStatementSummary[];
+};
+
+/** The used credit the current-credit table reports, before its response evidence is attached. */
+type FubonCurrentUsedCreditTable = Readonly<{
+  limit: string;
+  available: string;
+  usedCredit: string;
+  sourceField: "正卡人信用額度-正卡人可用額度";
+}>;
+export type FubonCurrentUsedCreditSnapshot = FubonCurrentUsedCreditTable & Readonly<{
+  endpoint: string;
+  httpDate: string;
+  cacheControl: string;
+}>;
+export type StatementSummary = {
+  period: string;
+  cycleStart: string;
+  cycleEnd: string;
+  issueDate: string;
+  dueDate: string;
+  balance: string;
+  minimumPayment?: string;
+};
+type IssuerStatementSummary = Omit<
+  StatementSummary,
+  "cycleStart" | "cycleEnd" | "dueDate"
+> & { dueDate?: string };
+const periodTabs = [
+  { offset: 1, label: "本期" },
+  { offset: 2, label: "前一期" },
+  { offset: 3, label: "前二期" },
+  { offset: 4, label: "前三期" },
+  { offset: 5, label: "前四期" },
+  { offset: 6, label: "前五期" },
+] as const;
+
+export function isFubonCreditCardStatementUnavailableText(
+  value: string | null | undefined,
+): boolean {
+  const normalized = collapseSourceWhitespace(value).replace(/\s+/gu, "");
+  return /目前帳單產製中[,，]?暫時無法查詢/u.test(normalized);
+}
+
+function isFubonCreditCardNoRecordText(
+  value: string | null | undefined,
+): boolean {
+  return /查無資料|查無相關資料|無資料|無消費/.test(collapseSourceWhitespace(value));
+}
+
+function toAsciiDigits(value: string): string {
+  return value.replace(/[０-９]/g, (char) =>
+    String.fromCharCode(char.charCodeAt(0) - 0xff10 + 0x30),
+  );
+}
+
+function digitsOnly(value: string): string {
+  return toAsciiDigits(value).replace(/\D/g, "");
+}
+
+function fullPanCandidate(value: string): string | undefined {
+  if (value.includes("*")) return undefined;
+  const match = value.match(/(?<!\d)(?:\d[\s-]*){12,19}(?!\d)/u);
+  if (!match) return undefined;
+  return normalizeFubonCreditCardPan(match[0]);
+}
+
+function safeCardLabel(value: string): string {
+  return collapseSourceWhitespace(
+    toAsciiDigits(value).replace(
+      /(?<!\d)(?:\d[\s-]*){12,19}(?!\d)/gu,
+      "",
+    ),
+  );
+}
+
+function matchesFilter(value: string, filters: string[]): boolean {
+  if (filters.length === 0) return true;
+
+  const normalizedValue = toAsciiDigits(value).toLowerCase();
+  const valueDigits = digitsOnly(value);
+
+  return filters.some((filter) => {
+    const normalizedFilter = toAsciiDigits(filter).toLowerCase().trim();
+    const filterDigits = digitsOnly(filter);
+    return (
+      normalizedValue.includes(normalizedFilter) ||
+      (filterDigits.length > 0 && valueDigits.endsWith(filterDigits))
+    );
+  });
+}
+
+function isDateLike(value: string): boolean {
+  return /^\d{3,4}\/\d{2}\/\d{2}$/.test(toAsciiDigits(collapseSourceWhitespace(value)));
+}
+
+function consumeDateSortKey(row: CsvRow): string {
+  const date = toAsciiDigits(collapseSourceWhitespace(row.consume_date));
+  const match = date.match(/^(\d{3,4})\/(\d{2})\/(\d{2})$/);
+  if (!match) return "";
+
+  const year =
+    match[1].length === 3 ? Number(match[1]) + 1911 : Number(match[1]);
+  return `${String(year).padStart(4, "0")}${match[2]}${match[3]}`;
+}
+
+function compareRowsByConsumeDateDesc(left: CsvRow, right: CsvRow): number {
+  return consumeDateSortKey(right).localeCompare(consumeDateSortKey(left));
+}
+
+export function parseFubonStatementCardLabel(cardLabel: string): {
+  cardNumber: string;
+  cardLabel: string;
+  fullPan?: string;
+} {
+  const asciiLabel = toAsciiDigits(collapseSourceWhitespace(cardLabel));
+  const fullPan = fullPanCandidate(asciiLabel);
+  const digits = digitsOnly(asciiLabel);
+  return {
+    cardNumber: fullPan?.slice(-4) ?? digits.slice(-4),
+    cardLabel: safeCardLabel(
+      asciiLabel.replace(/末\s*\d+\s*碼\s*\d+$/, ""),
+    ),
+    ...(fullPan ? { fullPan } : {}),
+  };
+}
+
+function paymentStatusValue(description: string): string {
+  if (description.includes("網路繳款")) return "paid_by_online_banking";
+  if (description.includes("行動銀行繳款")) return "paid_by_mobile_banking";
+  if (description.includes("前期應繳總額")) return "previous_balance";
+  return "";
+}
+
+export function isFubonStatementSummaryRow(cells: string[]): boolean {
+  const description = cells[1] ?? "";
+  return ["網路繳款", "行動銀行繳款", "前期應繳總額"].some((value) =>
+    description.includes(value),
+  );
+}
+
+function paymentStatusFromRows(
+  period: string,
+  previousBalanceCells: string[] | null,
+  paymentCells: string[] | null,
+): PaymentStatus | null {
+  if (!previousBalanceCells && !paymentCells) return null;
+  const paymentDescription = paymentCells?.[1] ?? "";
+  const previousBalance = previousBalanceCells?.[5] ?? "";
+  const paymentStatus = paymentDescription
+    ? paymentStatusValue(paymentDescription)
+    : "previous_balance_only";
+
+  return {
+    statement_period: period,
+    payment_status: paymentStatus,
+    previous_balance: previousBalance || undefined,
+    payment_date: paymentCells?.[0] || undefined,
+    payment_posting_date: paymentCells?.[2] || undefined,
+    payment_amount: paymentCells?.[5] || undefined,
+    payment_description: paymentDescription || undefined,
+  };
+}
+
+/** A task under the 信用卡 header menu, reached through its task link (ADR 0066). */
+function creditCardRoute(
+  description: string,
+  taskClass: string,
+  text: string,
+  ready: FubonRoute["ready"],
+): FubonRoute {
+  return {
+    description,
+    // The task class names this link exactly; the text can also match another menu's link.
+    link: (scope) => [scope.locator(`a.${taskClass}`), scope.locator("a").filter({ hasText: text })],
+    menu: "#menu_CCC",
+    ready,
+  };
+}
+
+const CURRENT_CREDIT_ROUTE = creditCardRoute(
+  "Fubon current credit balance table",
+  "task_CCCQU002.menu_CCC0201",
+  "帳務查詢",
+  (scope) => hasAttachedLocator(scope.locator("table.CBO_totalTb")),
+);
+
+const STATEMENT_DETAILS_ROUTE = creditCardRoute(
+  "credit card statement result",
+  "task_CCCQU003.menu_CCC0202",
+  "帳單明細查詢",
+  isStatementDetailsResult,
+);
+
+const UNBILLED_DETAILS_ROUTE = creditCardRoute(
+  "unbilled credit card result",
+  "task_CCCQU004.menu_CCC0203",
+  "未出帳單消費明細",
+  isUnbilledDetailsResult,
+);
+
+type FubonCurrentCreditAcquisition = Readonly<{
+  evidence: Readonly<{ kind: "html"; html: string }>;
+  response: ProviderResponse;
+}>;
+
+const FUBON_CURRENT_USED_CREDIT_CONTRACT =
+  CREDIT_CARD_CURRENT_BALANCE_ROUTE_CONTRACTS["fubon/credit-card/current-used-credit-v1"];
+
+const fubonCurrentUsedCreditSnapshot: CurrentStateSnapshotDeclaration<
+  FubonCurrentCreditAcquisition,
+  FubonCurrentUsedCreditSnapshot,
+  CurrentUsedCreditCapture<FubonCreditCardValidatedCapture>,
+  "required",
+  CreditCardCurrentBalanceCaptureInput
+> = {
+  product: "current-balance",
+  kind: CURRENT_CREDIT_CARD_BALANCE_STAGING,
+  matching: issuerAggregateMatching("Fubon current used credit"),
+  build: (row, { capture }) => fubonCreditCurrentSnapshotCapture(capture, row),
+  response: {
+    label: "Fubon current used credit",
+    host: FUBON_CURRENT_USED_CREDIT_CONTRACT.endpointHost,
+    endpoints: [{
+      path: FUBON_CURRENT_USED_CREDIT_CONTRACT.endpointPath,
+      method: "GET",
+      // The bank's dispatcher redirects here with a trailing separator: `?menuId=CCC0201&`.
+      search: /^\?(?:menuId=CCC0201(?:&showLogin=false)?|showLogin=false&menuId=CCC0201)&?$/u,
+    }],
+    cacheControl: FUBON_CURRENT_USED_CREDIT_CONTRACT.requiredCacheTokens,
+    providerDate: "required",
+  },
+  parse: (decoded, response) => {
+    const table = parseFubonCurrentCreditCardUsedCreditHtml(decoded.html);
+    if (!table) throw new Error("Fubon current credit page has no used-credit table.");
+    return [{
+      ...table,
+      endpoint: response.url.href,
+      httpDate: response.providerDate.raw,
+      cacheControl: response.cacheControl,
+    }];
+  },
+};
+
+type FubonCurrentCreditPage = Readonly<{ html: string }> | Readonly<{ error: unknown }>;
+
+/**
+ * Read the current-credit page through the snapshot module. The page's own
+ * GET carries the response evidence: without it there is nothing to read;
+ * with it, any failure to read the page fails the capture.
+ */
+async function readFubonCurrentUsedCredit(
+  site: FubonEbankSite,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+): Promise<readonly FubonCurrentUsedCreditSnapshot[] | undefined> {
+  const { frames } = site;
+  const { reader } = product;
+  // The page's DOM is the evidence; the reply only carries its transport facts.
+  let read: ProviderWitness<FubonCurrentCreditPage> | Readonly<{ error: unknown }>;
+  try {
+    read = await reader.witness(frames, fubonCurrentUsedCreditSnapshot.response, {
+      // A chain that leaves the endpoint ends in a reply the declaration refuses, not in no reply.
+      waitFor: endsRequestChainFrom(FUBON_CURRENT_USED_CREDIT_CONTRACT.endpointPath, "GET"),
+      timeoutMs: 60_000,
+      trigger: async (): Promise<FubonCurrentCreditPage> => {
+        try {
+          const scope = await site.open(CURRENT_CREDIT_ROUTE);
+          return { html: await frames.withSignal((signal) => scope.locator("body").innerHTML({ signal })) };
+        } catch (error) {
+          if (context.signal.aborted) throw error;
+          return { error };
+        }
+      },
+    });
+  } catch (error) {
+    if (context.signal.aborted) throw error;
+    if (error instanceof errors.TimeoutError) return undefined;
+    read = { error };
+  }
+  return await readCurrentStateSnapshot(fubonCurrentUsedCreditSnapshot, {
+    acquire: async () => {
+      if ("error" in read) throw read.error;
+      if ("error" in read.triggered) throw read.triggered.error;
+      return { evidence: { kind: "html", html: read.triggered.html }, response: read.response };
+    },
+    product,
+  });
+}
+
+function fubonCreditCurrentSnapshotDate(httpDate: string): string {
+  const milliseconds = Date.parse(httpDate);
+  if (!Number.isFinite(milliseconds)) throw new Error("Fubon credit current snapshot HTTP Date is invalid.");
+  return taipeiDate(milliseconds);
+}
+
+function fubonCreditCurrentSnapshotCapture(
+  capture: FubonCreditCardValidatedCapture,
+  snapshot: FubonCurrentUsedCreditSnapshot,
+): CreditCardCurrentBalanceCaptureInput {
+  const effectiveAt = new Date(Date.parse(snapshot.httpDate)).toISOString();
+  const limit = fubonCreditExactAmount(snapshot.limit);
+  const available = fubonCreditExactAmount(snapshot.available);
+  const used = creditCardCurrentUsedAmountFromLimitAndAvailable(limit, available);
+  const sourceRecordKey = `sha256:${createHash("sha256")
+    .update(JSON.stringify(["fubon-credit-current-used-credit-v1", capture.identity.accountNaturalKey, snapshot.httpDate]))
+    .digest("base64url")}`;
+  const providerKey = `sha256:${createHash("sha256")
+    .update(JSON.stringify(["fubon-credit-current-used-credit-provider-v1", snapshot.endpoint]))
+    .digest("base64url")}`;
+  const time = {
+    effectiveAt,
+    effectiveTimeBasis: "provider-http-date" as const,
+    effectiveTimeRuleVersion: FUBON_CURRENT_USED_CREDIT_CONTRACT.contractVersion,
+    sourceField: "HTTP Date" as const,
+    sourceValue: snapshot.httpDate,
+    contractVersion: FUBON_CURRENT_USED_CREDIT_CONTRACT.contractVersion,
+  };
+  const estimate = {
+    kind: "estimate" as const,
+    basis: "credit-limit-minus-available" as const,
+    formula: "正卡人信用額度-正卡人可用額度",
+    limit,
+    available,
+  };
+  return assembleCurrentCreditCardCapture({
+    captureId: `${capture.captureId}:current-used-credit`,
+    authorityRoute: "fubon/credit-card/current-used-credit-v1",
+    contractVersion: FUBON_CURRENT_USED_CREDIT_CONTRACT.contractVersion,
+    subjectDigest: capture.identity.accountNaturalKey,
+    identity: canonicalCreditCardCurrentBalanceIdentity({
+      integrationNamespace: "fubon",
+      sourceConnectionKey: capture.identity.sourceConnectionKey,
+      identityEpochKey: capture.identity.identityEpochKey,
+      sourceAccountKey: capture.identity.accountNaturalKey,
+    }),
+    observedAt: capture.observedAt,
+    scope: {
+      startDate: fubonCreditCurrentSnapshotDate(snapshot.httpDate),
+      endDate: fubonCreditCurrentSnapshotDate(snapshot.httpDate),
+    },
+    providerResponse: {
+      endpoint: snapshot.endpoint,
+      status: 200,
+      cacheControl: snapshot.cacheControl,
+    },
+    page: {
+      metadata: { sourceField: snapshot.sourceField, table: "CBO_totalTb:credit" },
+    },
+  }, [{
+    sourceRecordKey,
+    providerKey,
+    observationKey: "issuer-aggregate",
+    sourceField: snapshot.sourceField,
+    currency: "TWD",
+    value: used,
+    time,
+    estimate,
+    compact: {
+      provider: "fubon",
+      formula: estimate.formula,
+      limitText: snapshot.limit,
+      availableText: snapshot.available,
+    },
+  }]);
+}
+
+async function openStatementDetailsPage(site: FubonEbankSite): Promise<BrowserScope> {
+  const scope = await site.open(STATEMENT_DETAILS_ROUTE);
+  if (await hasFubonCreditCardNoRecord(scope)) {
+    throw new StatementComponentAbsentError(
+      "Fubon credit-card statement records are not available for this account.",
+      "no_data",
+    );
+  }
+  if (await hasFubonCreditCardStatementUnavailable(scope)) return scope;
+  await site.frames.withSignal((signal) =>
+    statementDetailsTable(scope).waitFor({
+      state: "attached",
+      timeout: 60_000,
+      signal,
+    }),
+  );
+  return scope;
+}
+
+async function isStatementDetailsResult(scope: BrowserScope): Promise<boolean> {
+  return (
+    (await hasAttachedLocator(statementDetailsTable(scope))) ||
+    (await hasFubonCreditCardNoRecord(scope)) ||
+    (await hasFubonCreditCardStatementUnavailable(scope))
+  );
+}
+
+async function isUnbilledDetailsResult(scope: BrowserScope): Promise<boolean> {
+  return (
+    (await hasAttachedLocator(unbilledDetailsTable(scope))) ||
+    (await hasFubonCreditCardNoRecord(scope))
+  );
+}
+
+async function findStatementDetailsScope(
+  site: FubonEbankSite,
+  timeoutMs = 60_000,
+): Promise<BrowserScope> {
+  return await site.frames.until(async () => {
+    for (const scope of site.frames.scopes()) {
+      if (await isStatementDetailsResult(scope)) return scope;
+    }
+    return null;
+  }, "Could not find credit card statement result in any frame.", { timeoutMs });
+}
+
+/**
+ * Yield each period scope only while it is the live response for that period.
+ * Consumers must finish reading the yielded scope before the next iteration,
+ * because the bank reuses/replaces the transaction frame on tab changes.
+ */
+export async function* iterateFubonStatementPeriodProbes(
+  site: FubonEbankSite,
+  periodOffsets: readonly number[],
+): AsyncGenerator<FubonStatementPeriodProbe> {
+  for (const periodOffset of periodOffsets) {
+    await selectStatementPeriod(site, periodOffset);
+    const scope = await findStatementDetailsScope(site);
+    const status = (await hasFubonCreditCardStatementUnavailable(scope))
+      ? "temporarily-unavailable"
+      : (await hasFubonCreditCardNoRecord(scope))
+        ? "no-record"
+        : "available";
+    yield { periodOffset, status, scope };
+  }
+}
+
+async function openUnbilledDetailsPage(
+  site: FubonEbankSite,
+): Promise<{ scope: BrowserScope; providerNoRecord: boolean }> {
+  const scope = await site.open(UNBILLED_DETAILS_ROUTE);
+  if (
+    !(await hasAttachedLocator(unbilledDetailsTable(scope))) &&
+    (await hasFubonCreditCardNoRecord(scope))
+  )
+    return { scope, providerNoRecord: true };
+
+  await site.frames.withSignal((signal) =>
+    unbilledDetailsTable(scope).waitFor({
+      state: "attached",
+      timeout: 60_000,
+      signal,
+    }),
+  );
+  return { scope, providerNoRecord: false };
+}
+
+async function hasFubonCreditCardNoRecord(
+  scope: BrowserScope,
+): Promise<boolean> {
+  const bodyText = await scope
+    .locator("body")
+    .textContent({ timeout: 500 })
+    .catch(() => "");
+  return isFubonCreditCardNoRecordText(bodyText);
+}
+
+async function hasFubonCreditCardStatementUnavailable(
+  scope: BrowserScope,
+): Promise<boolean> {
+  const bodyText = await scope
+    .locator("body")
+    .textContent({ timeout: 500 })
+    .catch(() => "");
+  return isFubonCreditCardStatementUnavailableText(bodyText);
+}
+
+function statementDetailsTable(scope: BrowserScope): Locator {
+  return scope
+    .locator("table")
+    .filter({ hasText: "消費日期" })
+    .filter({ hasText: "外幣折算日/幣別" })
+    .filter({ hasText: "臺幣金額" })
+    .first();
+}
+
+function statementSummaryTable(scope: BrowserScope): Locator {
+  return scope
+    .locator("table")
+    .filter({ hasText: "帳單年月" })
+    .filter({ hasText: "信用額度" })
+    .first();
+}
+
+function statementPaymentSummaryTable(scope: BrowserScope): Locator {
+  return scope
+    .locator("table")
+    .filter({ hasText: "本期應繳總額" })
+    .filter({ hasText: "最低應繳金額" })
+    .first();
+}
+
+function unbilledDetailsTable(scope: BrowserScope): Locator {
+  return scope
+    .locator("table")
+    .filter({ hasText: "消費卡號後四碼" })
+    .filter({ hasText: "指定消費分期" })
+    .first();
+}
+
+async function readCells(frames: FrameScope, row: Locator): Promise<string[]> {
+  const cells = row.locator("th,td");
+  const count = await cells.count();
+  const values: string[] = [];
+  for (let index = 0; index < count; index += 1) {
+    values.push(collapseSourceWhitespace(await frames.withSignal((signal) => cells.nth(index).textContent({ signal }))));
+  }
+  return values;
+}
+
+async function gridState(frames: FrameScope, scope: BrowserScope): Promise<GridState> {
+  const fields = scope.locator("input, select");
+  let currentPage: string | undefined;
+  let currentPageSize: string | undefined;
+  let sourceDeclaredRowCount: number | undefined;
+  const count = await fields.count();
+  for (let index = 0; index < count; index += 1) {
+    const field = fields.nth(index);
+    const attribute = (name: string) => frames.withSignal((signal) => field.getAttribute(name, { signal }));
+    const value = () => frames.withSignal((signal) => field.inputValue({ signal }));
+    const key = (await attribute("name")) ?? (await attribute("id")) ?? "";
+    if (/currentpagesize/i.test(key)) {
+      currentPageSize ??= await value();
+    } else if (/currentpage/i.test(key)) {
+      currentPage ??= await value();
+    } else if (/total(?:record|row)|recordcount/i.test(key)) {
+      const candidate = Number(toAsciiDigits(await value()).replace(/\D/gu, ""));
+      if (Number.isSafeInteger(candidate) && candidate >= 0)
+        sourceDeclaredRowCount ??= candidate;
+    }
+  }
+  return {
+    currentPage,
+    currentPageSize,
+    sourceDeclaredRowCount,
+  };
+}
+
+async function readStatementPeriodLabel(
+  site: FubonEbankSite,
+  scope: BrowserScope,
+): Promise<string> {
+  const rows = statementSummaryTable(scope).locator("tr");
+  await site.frames.withSignal((signal) => rows.nth(1).waitFor({ state: "attached", timeout: 60_000, signal }));
+  const cells = await readCells(site.frames, rows.nth(1));
+  return cells[0] ?? "";
+}
+
+const CJK_DATE_DIGITS = "〇零一二三四五六七八九十百千万萬億兆";
+const FUBON_DATE_SHAPE_MAX_LENGTH = 96;
+const FUBON_DATE_DIAGNOSTIC_MAX_INPUT_LENGTH = 256;
+
+function isFubonDiagnosticDigit(value: string): boolean {
+  return /^\p{N}$/u.test(value) || CJK_DATE_DIGITS.includes(value);
+}
+
+function fubonDateInputShape(value: string): string {
+  const cleaned = collapseSourceWhitespace(value);
+  let digitCount = 0;
+  const shape = Array.from(cleaned, (char) => {
+    if (isFubonDiagnosticDigit(char)) {
+      digitCount += 1;
+      return "#";
+    }
+    if (char === " ") return " ";
+    if (/[/.\-():：~～*＊†‡※／．。－]/u.test(char)) return char;
+    if (/^\p{L}$/u.test(char)) return "<letter>";
+    if (/^\p{P}$/u.test(char)) return "<punct>";
+    if (/^\p{S}$/u.test(char)) return "<symbol>";
+    if (/^\p{M}$/u.test(char)) return "<mark>";
+    if (/^\p{Z}$/u.test(char)) return " ";
+    return "<other>";
+  }).join("");
+  const boundedShape =
+    shape.length > FUBON_DATE_SHAPE_MAX_LENGTH
+      ? `${shape.slice(0, FUBON_DATE_SHAPE_MAX_LENGTH - 3)}...`
+      : shape;
+  return `shape(length=${Math.min(cleaned.length, FUBON_DATE_DIAGNOSTIC_MAX_INPUT_LENGTH)},digits=${Math.min(digitCount, FUBON_DATE_DIAGNOSTIC_MAX_INPUT_LENGTH)},masked=${boundedShape})`;
+}
+
+function throwFubonExplicitDateError(value: string, label: string): never {
+  throw new Error(
+    `Fubon ${label} is not an explicit source date (${fubonDateInputShape(value)}).`,
+  );
+}
+
+function isoFubonDate(value: string, label: string): string {
+  const normalized = toAsciiDigits(collapseSourceWhitespace(value))
+    .replace(/^民國\s*/u, "")
+    .replace(/[／]/gu, "/")
+    .replace(/[．。]/gu, ".")
+    .replace(/[－]/gu, "-");
+  const match =
+    normalized.match(
+      /^(\d{3,4})\s*[\/.\-]\s*(\d{1,2})\s*[\/.\-]\s*(\d{1,2})(?:\s*(?:日|號))?(.*)$/u,
+    ) ??
+    normalized.match(
+      /^(\d{3,4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*(?:日|號)?(.*)$/u,
+    );
+  if (!match) throwFubonExplicitDateError(value, label);
+  const suffix = collapseSourceWhitespace(match[4]);
+  if (suffix) {
+    const parenthesized = /^(?:\(|（)(.*)(?:\)|）)$/u.exec(suffix);
+    const isTextAnnotation =
+      parenthesized &&
+      Boolean(parenthesized[1]) &&
+      !/[\d０-９\/.\-－]/u.test(parenthesized[1]);
+    const isWeekdayAnnotation = /^(?:(?:星期|週|周)\s*)?[一二三四五六日天]$/u.test(
+      suffix,
+    );
+    const isFootnoteMarker = /^[*＊†‡※]+$/u.test(suffix);
+    if (!isTextAnnotation && !isWeekdayAnnotation && !isFootnoteMarker)
+      throwFubonExplicitDateError(value, label);
+  }
+  const year = match[1]!.length === 3 ? Number(match[1]) + 1911 : Number(match[1]);
+  const result = `${String(year).padStart(4, "0")}-${match[2]!.padStart(2, "0")}-${match[3]!.padStart(2, "0")}`;
+  if (!isCalendarDate(result)) throw new Error(`Fubon ${label} is not a valid source date.`);
+  return result;
+}
+
+function exactFubonAmount(value: string, label: string): { amount: string; signed: string } {
+  const normalized = toAsciiDigits(collapseSourceWhitespace(value))
+    .replaceAll(",", "")
+    .replace(/(?:NT\$|TWD|新臺幣|台幣|元)/giu, "")
+    .trim();
+  const parentheses = /^\((\d+(?:\.\d+)?)\)$/u.exec(normalized);
+  const signed = parentheses ? `-${parentheses[1]}` : normalized;
+  if (!/^[+-]?\d+(?:\.\d+)?$/u.test(signed))
+    throw new Error(`Fubon ${label} is not an exact source amount.`);
+  return { amount: signed.replace(/^[+-]/u, ""), signed };
+}
+
+/**
+ * Read only the exact first-cell labels from the nested credit table.  The
+ * outer CBO_totalTb layout table is deliberately ignored, so repeated nested
+  * markup cannot double-count a component.
+ */
+type FubonHtmlTable = Readonly<{
+  start: number;
+  end: number;
+  html: string;
+  className: string;
+}>;
+
+function fubonHtmlAttribute(tag: string, name: string): string {
+  const match = tag.match(
+    new RegExp(`(?:^|\\s)${name}\\s*=\\s*("([^"]*)"|'([^']*)'|([^\\s>]+))`, "iu"),
+  );
+  return match?.[2] ?? match?.[3] ?? match?.[4] ?? "";
+}
+
+function fubonHtmlTables(html: string): FubonHtmlTable[] {
+  const tables: FubonHtmlTable[] = [];
+  const stack: Array<{ start: number; open: string }> = [];
+  for (const token of html.matchAll(/<\/?table\b[^>]*>/giu)) {
+    if (token.index === undefined) continue;
+    if (token[0].startsWith("</")) {
+      const open = stack.pop();
+      if (!open) throw new Error("Fubon current credit table markup is unbalanced.");
+      tables.push({
+        start: open.start,
+        end: token.index + token[0].length,
+        html: html.slice(open.start, token.index + token[0].length),
+        className: fubonHtmlAttribute(open.open, "class"),
+      });
+    } else {
+      stack.push({ start: token.index, open: token[0] });
+    }
+  }
+  if (stack.length > 0) throw new Error("Fubon current credit table markup is unbalanced.");
+  return tables.sort((left, right) => left.start - right.start);
+}
+
+function fubonDirectTableRows(table: FubonHtmlTable, allTables: readonly FubonHtmlTable[]): string[][] {
+  let direct = table.html;
+  const nestedTables = allTables
+    .filter((candidate) => candidate.start > table.start && candidate.end < table.end)
+    .filter((candidate) =>
+      !allTables.some(
+        (ancestor) =>
+          ancestor.start > table.start &&
+          ancestor.start < candidate.start &&
+          ancestor.end >= candidate.end,
+      ),
+    );
+  for (const nested of nestedTables
+    .sort((left, right) => right.start - left.start)) {
+    const localStart = nested.start - table.start;
+    const localEnd = nested.end - table.start;
+    direct = `${direct.slice(0, localStart)} ${direct.slice(localEnd)}`;
+  }
+  return [...direct.matchAll(/<tr\b[^>]*>[\s\S]*?<\/tr>/giu)].map((row) =>
+    [...row[0].matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/giu)].map((cell) =>
+      collapseSourceWhitespace(cell[1]?.replace(/<[^>]+>/gu, " ")),
+    ),
+  );
+}
+
+export function parseFubonCurrentCreditCardUsedCreditHtml(
+  html: string,
+): FubonCurrentUsedCreditTable | undefined {
+  const tables = fubonHtmlTables(html);
+  const approvedRoots = tables.filter((table) =>
+    /(?:^|\s)CBO_totalTb(?:\s|$)/u.test(table.className),
+  );
+  const candidates = tables.filter((table) =>
+    approvedRoots.some((root) => table.start >= root.start && table.end <= root.end),
+  );
+  const matching = candidates.filter((table) => {
+    const rows = fubonDirectTableRows(table, tables);
+    return rows.some((row) => row[0] === "正卡人信用額度") &&
+      rows.some((row) => row[0] === "正卡人可用額度");
+  });
+  if (matching.length > 1)
+    throw new Error("Fubon current credit table is ambiguous.");
+  const table = matching[0];
+  if (!table) return undefined;
+  const rows = fubonDirectTableRows(table, tables);
+  const limitRows = rows.filter((row) => row[0] === "正卡人信用額度");
+  const availableRows = rows.filter((row) => row[0] === "正卡人可用額度");
+  if (limitRows.length !== 1 || availableRows.length !== 1)
+    throw new Error("Fubon current credit component rows are missing or ambiguous.");
+  const limit = exactFubonAmount(limitRows[0][1] ?? "", "credit limit").signed;
+  const availableAmount = exactFubonAmount(availableRows[0][1] ?? "", "available credit").signed;
+  return {
+    limit,
+    available: availableAmount,
+    usedCredit: subtractFubonDecimalText(limit, availableAmount),
+    sourceField: "正卡人信用額度-正卡人可用額度",
+  };
+}
+
+function fubonCreditExactAmount(value: string): CreditCardExactAmount {
+  const normalized = value.replaceAll(",", "");
+  const sign = normalized.startsWith("-") ? "-" : "";
+  const unsigned = normalized.replace(/^[+-]/u, "");
+  const [integer, fraction = ""] = unsigned.split(".");
+  const coefficient = `${sign}${integer.replace(/^0+(?=\d)/u, "") || "0"}${fraction}`;
+  return { coefficient: coefficient === "-0" ? "0" : coefficient, scale: fraction.length };
+}
+
+function subtractFubonDecimalText(left: string, right: string): string {
+  const parse = (value: string): { coefficient: bigint; scale: number } => {
+    const normalized = value.replaceAll(",", "");
+    const sign = normalized.startsWith("-") ? -1n : 1n;
+    const unsigned = normalized.replace(/^[+-]/u, "");
+    const [integer, fraction = ""] = unsigned.split(".");
+    return {
+      coefficient: sign * BigInt(`${integer}${fraction}` || "0"),
+      scale: fraction.length,
+    };
+  };
+  const a = parse(left);
+  const b = parse(right);
+  let scale = Math.max(a.scale, b.scale);
+  let coefficient = a.coefficient * 10n ** BigInt(scale - a.scale) - b.coefficient * 10n ** BigInt(scale - b.scale);
+  if (coefficient === 0n) return "0";
+  const negative = coefficient < 0n;
+  if (negative) coefficient = -coefficient;
+  while (scale > 0 && coefficient % 10n === 0n) {
+    coefficient /= 10n;
+    scale -= 1;
+  }
+  const digits = coefficient.toString().padStart(scale + 1, "0");
+  const split = scale === 0 ? digits : `${digits.slice(0, -scale)}.${digits.slice(-scale)}`;
+  return `${negative ? "-" : ""}${split}`;
+}
+
+function normalizedSummaryHeader(value: string): string {
+  return collapseSourceWhitespace(value).replace(/[：:\s]/gu, "");
+}
+
+function summaryValue(
+  values: ReadonlyMap<string, string>,
+  aliases: readonly string[],
+  label: string,
+): string {
+  for (const alias of aliases) {
+    const value = values.get(normalizedSummaryHeader(alias));
+    if (value) return value;
+  }
+  throw new Error(`Fubon settled statement summary is missing ${label}.`);
+}
+
+function isFubonProviderDueStatus(value: string): boolean {
+  const normalized = collapseSourceWhitespace(value);
+  // Fubon sometimes returns a non-date status (for example, "尚未出帳") in
+  // the due-date cell. Treat any non-empty, letter-bearing, digit-free value
+  // as that provider status. Anything containing digits still has to satisfy
+  // the explicit-date parser, so malformed dates and ambiguous ranges fail
+  // closed instead of being silently downgraded to a status.
+  return Boolean(normalized) && /\p{L}/u.test(normalized) && !/\p{N}/u.test(normalized);
+}
+
+/** Convert the two issuer summary tables into settled portfolio evidence. */
+export function parseFubonSettledStatementSummary(
+  headers: readonly string[],
+  cells: readonly string[],
+  paymentHeaders: readonly string[],
+  paymentCells: readonly string[],
+): IssuerStatementSummary {
+  const values = new Map<string, string>();
+  for (let index = 0; index < headers.length; index += 1) {
+    const header = normalizedSummaryHeader(headers[index] ?? "");
+    const value = collapseSourceWhitespace(cells[index] ?? "");
+    if (header && value) values.set(header, value);
+  }
+  const paymentValues = new Map<string, string>();
+  for (let index = 0; index < paymentHeaders.length; index += 1) {
+    const header = normalizedSummaryHeader(paymentHeaders[index] ?? "");
+    const value = collapseSourceWhitespace(paymentCells[index] ?? "");
+    if (header && value) paymentValues.set(header, value);
+  }
+  const period = summaryValue(values, ["帳單年月"], "billing period");
+  const issueDate = isoFubonDate(
+    summaryValue(values, ["帳單結帳日", "結帳日", "帳單日"], "issue date"),
+    "statement issue date",
+  );
+  const dueDateSource = summaryValue(
+    values,
+    ["繳款截止日", "繳款期限", "到期日"],
+    "due date",
+  );
+  const dueDate = isFubonProviderDueStatus(dueDateSource)
+    ? undefined
+    : isoFubonDate(dueDateSource, "statement due date");
+  const balance = exactFubonAmount(
+    summaryValue(
+      paymentValues,
+      ["本期應繳總額(註三)", "本期應繳總額", "應繳總額"],
+      "balance",
+    ),
+    "statement balance",
+  ).amount;
+  const minimumRaw = [...["最低應繳金額", "最低應繳"]]
+    .map((alias) => paymentValues.get(normalizedSummaryHeader(alias)))
+    .find(Boolean);
+  return {
+    period,
+    issueDate,
+    ...(dueDate ? { dueDate } : {}),
+    balance,
+    ...(minimumRaw
+      ? { minimumPayment: exactFubonAmount(minimumRaw, "statement minimum payment").amount }
+      : {}),
+  };
+}
+
+async function readSettledStatementSummaries(
+  frames: FrameScope,
+  scope: BrowserScope,
+): Promise<IssuerStatementSummary[]> {
+  const rows = statementSummaryTable(scope).locator("tr");
+  const count = await rows.count();
+  const paymentRows = statementPaymentSummaryTable(scope).locator("tr");
+  const paymentCount = await paymentRows.count();
+  if (count !== 2 || paymentCount !== 2)
+    throw new Error("Fubon settled portfolio summary tables are incomplete or ambiguous.");
+  const headers = await readCells(frames, rows.nth(0));
+  const cells = await readCells(frames, rows.nth(1));
+  const paymentHeaders = await readCells(frames, paymentRows.nth(0));
+  const paymentCells = await readCells(frames, paymentRows.nth(1));
+  if (!cells.some(Boolean) || !paymentCells.some(Boolean))
+    throw new Error("Fubon settled portfolio summary contains no issuer values.");
+  return [
+    parseFubonSettledStatementSummary(
+      headers,
+      cells,
+      paymentHeaders,
+      paymentCells,
+    ),
+  ];
+}
+
+export function resolveFubonSettledStatementCycles(
+  summaries: readonly IssuerStatementSummary[],
+): StatementSummary[] {
+  const periodCount = FUBON_STATEMENT_GRID.billedPeriodCount;
+  if (summaries.length !== periodCount || new Set(summaries.map((item) => item.period)).size !== periodCount)
+    throw new Error("Fubon portfolio admission requires six distinct issuer summaries.");
+  for (let index = 1; index < summaries.length; index += 1) {
+    if (summaries[index - 1]!.issueDate <= summaries[index]!.issueDate)
+      throw new Error("Fubon issuer statement close dates are not newest-to-oldest.");
+  }
+  // Five cycles are bounded by two consecutive issuer closing dates. The
+  // oldest visible month has no preceding close-date evidence, so it remains
+  // source evidence and is deliberately not promoted to a Statement.
+  return summaries.slice(0, -1).flatMap((summary, index) => {
+    if (!summary.dueDate) return [];
+    return [
+      {
+        ...summary,
+        dueDate: summary.dueDate,
+        cycleStart: nextIsoDate(summaries[index + 1]!.issueDate),
+        cycleEnd: summary.issueDate,
+      },
+    ];
+  });
+}
+
+function isStatementCardLabelRow(cells: string[]): boolean {
+  const nonEmpty = cells.filter(Boolean);
+  return (
+    nonEmpty.length === 1 &&
+    (/(?:正卡|附卡).*末[０-９0-9]{1,4}/u.test(nonEmpty[0]!) ||
+      (/(?:正卡|附卡)/u.test(nonEmpty[0]!) &&
+        fullPanCandidate(nonEmpty[0]!) !== undefined))
+  );
+}
+
+function isUnbilledCardLabelRow(cells: string[]): boolean {
+  const nonEmpty = cells.filter(Boolean);
+  return (
+    nonEmpty.length === 1 &&
+    (/^\d{6}\*+\d{4}$/u.test(nonEmpty[0]!) ||
+      fullPanCandidate(nonEmpty[0]!) !== undefined)
+  );
+}
+
+function isHeaderRow(cells: string[]): boolean {
+  return cells.includes("消費日期") && cells.includes("消費說明");
+}
+
+function hasUsefulData(cells: string[]): boolean {
+  return cells.some(Boolean);
+}
+
+const PERIOD_SELECTOR = "#form1\\:period";
+
+async function selectStatementPeriod(
+  site: FubonEbankSite,
+  periodOffset: number,
+): Promise<BrowserScope> {
+  const { frames } = site;
+  const period = periodTabs.find((item) => item.offset === periodOffset);
+  if (!period) throw new Error(`Unsupported period offset ${periodOffset}.`);
+
+  const scope = await frames.scopeWith(PERIOD_SELECTOR);
+  const currentValue = await frames.withSignal((signal) =>
+    scope.locator(PERIOD_SELECTOR).getAttribute("value", { signal }),
+  );
+
+  await site.waitForMaskToClear();
+
+  if (currentValue === String(periodOffset)) return scope;
+
+  const tab = scope.locator("a").filter({ hasText: period.label }).first();
+  await frames.withSignal((signal) => tab.waitFor({ state: "attached", timeout: 60_000, signal }));
+  await site.activate(tab);
+
+  const switched = await frames.until(async () => {
+    const candidate = await frames.scopeWith(PERIOD_SELECTOR, undefined, { timeoutMs: 5_000 });
+    const value = await frames.withSignal((signal) =>
+      candidate.locator(PERIOD_SELECTOR).getAttribute("value", { signal }),
+    );
+    return value === String(periodOffset) ? candidate : null;
+  }, `Timed out switching to period tab "${period.label}".`, { timeoutMs: 60_000 });
+  await site.waitForMaskToClear();
+  return switched;
+}
+
+async function readStatementRows(
+  frames: FrameScope,
+  scope: BrowserScope,
+  periodLabel: string,
+  cardFilters: string[],
+  requireCanonicalSummary: boolean,
+): Promise<StatementRowsResult> {
+  const summaries = requireCanonicalSummary
+    ? await readSettledStatementSummaries(frames, scope)
+    : [];
+  const rows = statementDetailsTable(scope).locator("tr");
+  const count = await rows.count();
+  const details: CsvRow[] = [];
+  let cardLabel = "";
+  let previousBalanceCells: string[] | null = null;
+  let paymentCells: string[] | null = null;
+
+  for (let index = 0; index < count; index += 1) {
+    const cells = await readCells(frames, rows.nth(index));
+    if (!hasUsefulData(cells) || isHeaderRow(cells)) continue;
+
+    if (isStatementCardLabelRow(cells)) {
+      cardLabel = cells.find(Boolean) ?? "";
+      continue;
+    }
+
+    if (isFubonStatementSummaryRow(cells)) {
+      if ((cells[1] ?? "").includes("前期應繳總額"))
+        previousBalanceCells = cells;
+      if (/網路繳款|行動銀行繳款/.test(cells[1] ?? "")) paymentCells = cells;
+      continue;
+    }
+
+    if (!isDateLike(cells[0] ?? "")) continue;
+    if (cardLabel && !matchesFilter(cardLabel, cardFilters)) continue;
+    if (!cardLabel && cardFilters.length > 0) continue;
+
+    const parsedCard = parseFubonStatementCardLabel(cardLabel);
+    const row: CsvRow = {
+      statement_period: periodLabel,
+      card_number: parsedCard.cardNumber,
+      card_label: parsedCard.cardLabel || safeCardLabel(cardLabel),
+      consume_date: cells[0] ?? "",
+      description: cells[1] ?? "",
+      posting_date: cells[2] ?? "",
+      foreign_currency: billedForeignCurrencyCell(cells[3] ?? ""),
+      foreign_amount: billedForeignAmountCell(cells[4] ?? ""),
+      twd_amount: cells[5] ?? "",
+      installment_action: "",
+      payment_status: "",
+    };
+    if (parsedCard.fullPan) fullPanByRow.set(row, parsedCard.fullPan);
+    details.push(row);
+  }
+
+  const paymentStatus = paymentStatusFromRows(
+    periodLabel,
+    previousBalanceCells,
+    paymentCells,
+  );
+  const paymentStatusLabel = paymentStatus?.payment_status ?? "";
+  for (const row of details) {
+    row.payment_status = paymentStatusLabel;
+  }
+
+  return { rows: details, summaries };
+}
+
+/** 外幣折算日/幣別 reads `115/01/02/USD`; the booked currency alone reads `TWD`. */
+function billedForeignCurrencyCell(cell: string): string {
+  return /^\d{2,3}\/\d{1,2}\/\d{1,2}\/(.+)$/u.exec(cell)?.[1] ?? cell;
+}
+
+/** 外幣金額/消費地 reads `12.34/USA`; a TWD-booked purchase abroad shows the country alone. */
+function billedForeignAmountCell(cell: string): string {
+  return /^(.+)\/[A-Z]{3}$/u.exec(cell)?.[1] ?? cell;
+}
+
+async function readUnbilledRows(
+  frames: FrameScope,
+  scope: BrowserScope,
+  cardFilters: string[],
+): Promise<CsvRow[]> {
+  const rows = unbilledDetailsTable(scope).locator("tr");
+  const count = await rows.count();
+  const details: CsvRow[] = [];
+  let cardNumber = "";
+  let fullPan: string | undefined;
+
+  for (let index = 0; index < count; index += 1) {
+    const cells = await readCells(frames, rows.nth(index));
+    if (!hasUsefulData(cells) || isHeaderRow(cells)) continue;
+
+    if (isUnbilledCardLabelRow(cells)) {
+      cardNumber = cells.find(Boolean) ?? "";
+      fullPan = fullPanCandidate(cardNumber);
+      continue;
+    }
+
+    if (cardNumber && !matchesFilter(cardNumber, cardFilters)) continue;
+    if (!cardNumber && cardFilters.length > 0) continue;
+    if (!isDateLike(cells[0] ?? "")) continue;
+
+    const row: CsvRow = {
+      statement_period: "unbilled",
+      card_number: fullPan?.slice(-4) ?? toAsciiDigits(cardNumber),
+      card_label: fullPan ? `末4碼 ${fullPan.slice(-4)}` : toAsciiDigits(cardNumber),
+      consume_date: cells[0] ?? "",
+      description: cells[1] ?? "",
+      posting_date: cells[2] ?? "",
+      foreign_currency: cells[4] ?? "",
+      foreign_amount: cells[5] ?? "",
+      twd_amount: cells[6] ?? "",
+    };
+    if (fullPan) fullPanByRow.set(row, fullPan);
+    details.push(row);
+  }
+
+  return details;
+}
+
+function cardKeyForRow(row: CsvRow): string {
+  return digitsOnly(row.card_number ?? "").slice(-4);
+}
+
+function fullPanForRow(row: CsvRow): string | undefined {
+  const captured = fullPanByRow.get(row);
+  if (captured) return captured;
+  const raw = row.card_number ?? "";
+  return fullPanCandidate(raw);
+}
+
+/**
+ * Return only the stable, bank-displayed portion of a masked card label.
+ *
+ * A masked source label (for example, 123456******1234) is consistency
+ * evidence for the last-four instrument identity: a second card with the
+ * same last four digits shows up as a different prefix and admission fails
+ * closed.  The raw label itself is never retained in the capture.
+ */
+function maskedCardSourceKey(row: CsvRow): string | undefined {
+  for (const value of [row.card_number ?? "", row.card_label ?? ""]) {
+    const normalized = toAsciiDigits(collapseSourceWhitespace(value)).replace(/[\s-]/gu, "");
+    const match = normalized.match(/(?<!\d)(\d{6}\*{2,}\d{4})(?!\d)/u);
+    if (match) {
+      const token = match[1]!;
+      return `${token.slice(0, 6)}*${token.slice(-4)}`;
+    }
+  }
+  return undefined;
+}
+
+type FubonInstrumentRowGroups = {
+  groups: Map<string, CsvRow[]>;
+  rowGroupKeys: Map<CsvRow, string>;
+};
+
+/**
+ * Group rows by the card's last four digits, the one identity input every
+ * Fubon surface shows.  Full card numbers and masked labels appear only on
+ * some pages, so they cannot take part in identity; they are checked for
+ * consistency instead, and distinct card evidence behind one last four fails
+ * closed rather than merging or splitting the instrument.
+ */
+function groupFubonRowsByInstrument(rows: readonly CsvRow[]): FubonInstrumentRowGroups {
+  const fullPansByLast4 = new Map<string, Set<string>>();
+  const projectionsByLast4 = new Map<string, Set<string>>();
+  const groups = new Map<string, CsvRow[]>();
+  const rowGroupKeys = new Map<CsvRow, string>();
+  for (const row of rows) {
+    const last4 = cardKeyForRow(row);
+    const fullPan = fullPanForRow(row);
+    const masked = maskedCardSourceKey(row);
+    if (fullPan && fullPan.slice(-4) !== last4)
+      throw new Error("Fubon full card number conflicts with its source last-four key.");
+    if (masked && masked.slice(-4) !== last4)
+      throw new Error("Fubon masked card label conflicts with its source last-four key.");
+    if (fullPan) {
+      const pans = fullPansByLast4.get(last4) ?? new Set<string>();
+      pans.add(fullPan);
+      fullPansByLast4.set(last4, pans);
+    }
+    const projection = fullPan ? `${fullPan.slice(0, 6)}*${last4}` : masked;
+    if (projection) {
+      const projections = projectionsByLast4.get(last4) ?? new Set<string>();
+      projections.add(projection);
+      projectionsByLast4.set(last4, projections);
+    }
+    const groupKey = `last4:${last4}`;
+    const group = groups.get(groupKey) ?? [];
+    group.push(row);
+    groups.set(groupKey, group);
+    rowGroupKeys.set(row, groupKey);
+  }
+  if ([...fullPansByLast4.values()].some((pans) => pans.size > 1))
+    throw new Error(
+      "Fubon distinct full card numbers share one last-four key; instrument identity is ambiguous.",
+    );
+  if ([...projectionsByLast4.values()].some((projections) => projections.size > 1))
+    throw new Error(
+      "Fubon card evidence shows distinct cards behind one last-four key; instrument identity is ambiguous.",
+    );
+  return { groups, rowGroupKeys };
+}
+
+function fubonCanonicalDigest(label: string, value: unknown): string {
+  return `${label}:sha256:${createHash("sha256")
+    .update(JSON.stringify(value))
+    .digest("base64url")}`;
+}
+
+function opaqueFubonOccurrenceToken(value: unknown): `sha256:${string}` {
+  return `sha256:${createHash("sha256")
+    .update(JSON.stringify(value))
+    .digest("base64url")}`;
+}
+
+function fubonStatementKeyForRow(row: CsvRow): string | null {
+  const period = collapseSourceWhitespace(row.statement_period);
+  return period && period !== "unbilled"
+    ? fubonCanonicalDigest("fubon-statement-v2", period)
+    : null;
+}
+
+/** A card row whose currency cell names TWD carries no foreign evidence: the amount is already booked in TWD. */
+function isFubonBookedCurrencyMarker(value: string | undefined): boolean {
+  return fubonIsoCurrency(collapseSourceWhitespace(value)) === "TWD";
+}
+
+type FubonForeignEvidence = {
+  foreignCurrency: string | null;
+  foreignAmount: { amount: string; signed: string } | null;
+};
+
+function fubonForeignEvidenceForRow(row: CsvRow): FubonForeignEvidence {
+  const presence = fubonForeignEvidencePresence(row);
+  if (presence.currencyIsBookedCurrency) {
+    if (presence.amountPresent)
+      throw new Error(
+        "Fubon booked-currency marker cannot be paired with foreign amount evidence.",
+      );
+    return { foreignCurrency: null, foreignAmount: null };
+  }
+  if (presence.currencyPresent !== presence.amountPresent)
+    throw new Error("Fubon foreign currency and amount evidence must be complete together.");
+  if (!presence.currencyPresent)
+    return { foreignCurrency: null, foreignAmount: null };
+  const foreignCurrency = fubonIsoCurrency(collapseSourceWhitespace(row.foreign_currency));
+  if (foreignCurrency === null)
+    throw new Error("Fubon foreign currency label is not an ISO currency.");
+  return {
+    foreignCurrency,
+    foreignAmount: exactFubonAmount(row.foreign_amount ?? "", "foreign amount"),
+  };
+}
+
+function fubonTransactionOccurrenceBaseKey(
+  row: CsvRow,
+  instrumentKey: string,
+): string {
+  const foreignEvidence = fubonForeignEvidenceForRow(row);
+  return JSON.stringify([
+    instrumentKey,
+    isoFubonDate(row.consume_date ?? "", "consume date"),
+    isoFubonDate(row.posting_date ?? "", "posting date"),
+    collapseSourceWhitespace(row.twd_amount),
+    foreignEvidence.foreignCurrency,
+    foreignEvidence.foreignAmount?.signed ?? null,
+    collapseSourceWhitespace(row.description),
+  ]);
+}
+
+const FUBON_FOREIGN_EVIDENCE_DIAGNOSTIC_PATTERN_LIMIT = 32;
+
+type FubonForeignEvidenceDiagnosticPattern = {
+  currencyPresent: boolean;
+  amountPresent: boolean;
+  currencyIsBookedCurrency: boolean;
+  twdAmountPresent: boolean;
+  billed: number;
+  unbilled: number;
+  rawSourceFieldsPresent: {
+    foreignCurrency: boolean;
+    foreignAmount: boolean;
+    twdAmount: boolean;
+  };
+  count: number;
+};
+
+type FubonForeignEvidenceDiagnostics = {
+  affectedRowCount: number;
+  patterns: FubonForeignEvidenceDiagnosticPattern[];
+  patternsTruncated: boolean;
+};
+
+function fubonForeignEvidencePresence(row: CsvRow): {
+  currencyPresent: boolean;
+  amountPresent: boolean;
+  currencyIsBookedCurrency: boolean;
+  twdAmountPresent: boolean;
+  billed: number;
+  unbilled: number;
+  rawSourceFieldsPresent: FubonForeignEvidenceDiagnosticPattern["rawSourceFieldsPresent"];
+} {
+  const currencyPresent = collapseSourceWhitespace(row.foreign_currency).length > 0;
+  const currencyIsBookedCurrency = isFubonBookedCurrencyMarker(
+    row.foreign_currency,
+  );
+  // A TWD-booked purchase abroad shows the merchant's country code in the
+  // foreign-amount column.
+  const foreignAmountText = collapseSourceWhitespace(row.foreign_amount);
+  const amountPresent =
+    foreignAmountText.length > 0 &&
+    !(currencyIsBookedCurrency && /^[A-Z]{3}$/u.test(foreignAmountText));
+  const twdAmountPresent = collapseSourceWhitespace(row.twd_amount).length > 0;
+  const unbilled = collapseSourceWhitespace(row.statement_period) === "unbilled";
+  return {
+    currencyPresent,
+    amountPresent,
+    currencyIsBookedCurrency,
+    twdAmountPresent,
+    billed: unbilled ? 0 : 1,
+    unbilled: unbilled ? 1 : 0,
+    rawSourceFieldsPresent: {
+      foreignCurrency: Object.hasOwn(row, "foreign_currency"),
+      foreignAmount: Object.hasOwn(row, "foreign_amount"),
+      twdAmount: Object.hasOwn(row, "twd_amount"),
+    },
+  };
+}
+
+/**
+ * Summarize incomplete foreign evidence without retaining any source values.
+ * The diagnostic is intentionally an aggregate over bounded presence
+ * patterns; it must not become a second source record or a logging surface
+ * for currency, amount, merchant, card, or date data.
+ */
+function summarizeFubonForeignEvidence(
+  rows: readonly CsvRow[],
+): FubonForeignEvidenceDiagnostics {
+  const patterns = new Map<string, FubonForeignEvidenceDiagnosticPattern>();
+  let affectedRowCount = 0;
+  let patternsTruncated = false;
+  for (const row of rows) {
+    const presence = fubonForeignEvidencePresence(row);
+    const evidenceIsInvalid = presence.currencyIsBookedCurrency
+      ? presence.amountPresent
+      : presence.currencyPresent !== presence.amountPresent;
+    if (!evidenceIsInvalid) continue;
+    affectedRowCount = boundedPreflightCount(affectedRowCount + 1);
+    const patternKey = JSON.stringify([
+      presence.currencyPresent,
+      presence.amountPresent,
+      presence.currencyIsBookedCurrency,
+      presence.twdAmountPresent,
+      presence.billed,
+      presence.unbilled,
+      presence.rawSourceFieldsPresent.foreignCurrency,
+      presence.rawSourceFieldsPresent.foreignAmount,
+      presence.rawSourceFieldsPresent.twdAmount,
+    ]);
+    const existing = patterns.get(patternKey);
+    if (existing) {
+      existing.count = boundedPreflightCount(existing.count + 1);
+      existing.billed = boundedPreflightCount(existing.billed + presence.billed);
+      existing.unbilled = boundedPreflightCount(existing.unbilled + presence.unbilled);
+      continue;
+    }
+    if (patterns.size >= FUBON_FOREIGN_EVIDENCE_DIAGNOSTIC_PATTERN_LIMIT) {
+      patternsTruncated = true;
+      continue;
+    }
+    patterns.set(patternKey, {
+      currencyPresent: presence.currencyPresent,
+      amountPresent: presence.amountPresent,
+      currencyIsBookedCurrency: presence.currencyIsBookedCurrency,
+      twdAmountPresent: presence.twdAmountPresent,
+      billed: presence.billed,
+      unbilled: presence.unbilled,
+      rawSourceFieldsPresent: presence.rawSourceFieldsPresent,
+      count: 1,
+    });
+  }
+  return {
+    affectedRowCount,
+    patterns: [...patterns.values()],
+    patternsTruncated,
+  };
+}
+
+/** The grid a row was served in, and the billing status that grid implies. */
+function fubonGridPlacement(
+  row: CsvRow,
+): Pick<FubonCreditCardCaptureInput["transactions"][number], "billingStatus" | "queryBucket"> {
+  const queriedPeriod = collapseSourceWhitespace(row.statement_period);
+  if (!queriedPeriod) throw new Error("Fubon credit-card row is missing its queried statement period.");
+  return {
+    billingStatus: row.statement_period === "unbilled" ? "unbilled" : "billed",
+    queryBucket: queriedPeriod === "unbilled"
+      ? { kind: "unbilled" }
+      : { kind: "statement", period: queriedPeriod },
+  };
+}
+
+/**
+ * A row whose TWD amount is exactly zero moves no money, so it has no
+ * direction and is left out of the capture. Its other fields are checked as an
+ * admitted row's are, so an unsupported value still cancels the capture.
+ */
+function isZeroValueRow(row: CsvRow): boolean {
+  const booked = exactFubonAmount(row.twd_amount ?? "", "booked amount");
+  if (!/^[+-]?0+(?:\.0+)?$/u.test(booked.signed)) return false;
+  isoFubonDate(row.consume_date ?? "", "consume date");
+  isoFubonDate(row.posting_date ?? "", "posting date");
+  fubonForeignEvidenceForRow(row);
+  if (!collapseSourceWhitespace(row.description))
+    throw new Error("Fubon credit-card row is missing its transaction description.");
+  return true;
+}
+
+function canonicalTransactionForRow(
+  row: CsvRow,
+  instrumentKey: string,
+  occurrenceIndex: number,
+  statementKey: string | null = fubonStatementKeyForRow(row),
+  sourceScopeKey?: string,
+): FubonCreditCardCaptureInput["transactions"][number] {
+  const consumeDate = isoFubonDate(row.consume_date ?? "", "consume date");
+  const postingDate = isoFubonDate(row.posting_date ?? "", "posting date");
+  const booked = exactFubonAmount(row.twd_amount ?? "", "booked amount");
+  const foreignEvidence = fubonForeignEvidenceForRow(row);
+  const { billingStatus, queryBucket } = fubonGridPlacement(row);
+  const sourceRecordKey = fubonCanonicalDigest("fubon-credit-row-v2", [
+    statementKey,
+    sourceScopeKey ?? null,
+    instrumentKey,
+    consumeDate,
+    postingDate,
+    booked.signed,
+    foreignEvidence.foreignCurrency,
+    foreignEvidence.foreignAmount?.signed ?? null,
+    collapseSourceWhitespace(row.description),
+    occurrenceIndex,
+  ]);
+  return {
+    sourceRecordKey,
+    occurrenceIndex,
+    instrumentKey,
+    consumeDate,
+    postingDate,
+    postingStatus: "posted",
+    direction: booked.signed.startsWith("-") ? "inflow" : "outflow",
+    bookedAmount: booked.amount,
+    signedAmount: booked.signed,
+    bookedCurrency: "TWD",
+    foreignCurrency: foreignEvidence.foreignCurrency,
+    foreignAmount: foreignEvidence.foreignAmount?.amount ?? null,
+    description: collapseSourceWhitespace(row.description),
+    billingStatus,
+    queryBucket,
+    ...(statementKey ? { statementKey } : {}),
+    ...(sourceScopeKey ? { sourceScopeKey } : {}),
+  };
+}
+
+function instrumentRoleForRows(
+  cardKey: string,
+  rows: readonly CsvRow[],
+): FubonCreditCardCaptureInput["instruments"][number]["role"] {
+  const roles = new Set<FubonCreditCardCaptureInput["instruments"][number]["role"]>();
+  for (const row of rows) {
+    const label = collapseSourceWhitespace(row.card_label);
+    if (/正卡/u.test(label)) roles.add("primary");
+    if (/附卡/u.test(label)) roles.add("supplementary");
+    if (/虛擬/u.test(label)) roles.add("virtual");
+    if (/換發|補發|replacement/iu.test(label)) roles.add("replacement");
+  }
+  if (roles.size !== 1)
+    throw new Error(
+      `Fubon card ${cardKey} lacks one unambiguous source-evidenced instrument role.`,
+    );
+  return [...roles][0]!;
+}
+
+function instrumentForRows(
+  instrumentKey: string,
+  cardKey: string,
+  rows: readonly CsvRow[],
+  evidenceSourceRecordKey: string,
+): FubonCreditCardCaptureInput["instruments"][number] {
+  const role = instrumentRoleForRows(cardKey, rows);
+  return {
+    instrumentKey,
+    cardMask: /^\d{4}$/u.test(cardKey) ? `****${cardKey}` : undefined,
+    role,
+    evidence: {
+      kind: "explicit-instrument-role" as const,
+      sourceRecordKey: evidenceSourceRecordKey,
+      contractVersion: FUBON_CREDIT_CARD_CAPTURE_CONTRACT.contractVersion,
+    },
+  };
+}
+
+const FUBON_PREFLIGHT_GRID_DIAGNOSTIC_LIMIT = FUBON_STATEMENT_GRID.billedPeriodCount + 1;
+const FUBON_PREFLIGHT_GRID_FAILURE: Readonly<Record<CreditCardStatementGridShortfall, string>> = {
+  "billed-period-count": "summary-count",
+  "billed-period-invalid": "summary-period-uniqueness",
+  "grid-count": "grid-count",
+  "grid-not-terminal": "grid-terminal-shape",
+};
+const FUBON_UNBILLED_GRID_INDEX = FUBON_STATEMENT_GRID.billedPeriodCount;
+const FUBON_PREFLIGHT_PERIOD_OFFSET_DIAGNOSTIC_LIMIT = 8;
+const FUBON_PREFLIGHT_COUNT_DIAGNOSTIC_LIMIT = 1_000_000_000;
+const FUBON_MAX_PAGE_SIZE = 2_147_483_647;
+
+function boundedPreflightCount(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0)
+    return FUBON_PREFLIGHT_COUNT_DIAGNOSTIC_LIMIT;
+  return Math.min(value, FUBON_PREFLIGHT_COUNT_DIAGNOSTIC_LIMIT);
+}
+
+function safePreflightGridValue(value: string | undefined): FubonPreflightGridValue {
+  if (value === undefined) return "missing";
+  const normalized = collapseSourceWhitespace(value);
+  if (!normalized) return "empty";
+  if (!/^\d{1,12}$/u.test(normalized)) return "non-numeric";
+  return Number(normalized);
+}
+
+function safePreflightRowCount(value: number | undefined): FubonPreflightRowCount {
+  if (value === undefined) return "missing";
+  if (!Number.isSafeInteger(value) || value < 0) return "invalid";
+  return boundedPreflightCount(value);
+}
+
+function preflightGridDiagnostic(state: GridState, index: number) {
+  return {
+    index,
+    providerNoRecord: state.providerNoRecord === true,
+    currentPage: safePreflightGridValue(state.currentPage),
+    currentPageSize: safePreflightGridValue(state.currentPageSize),
+    sourceDeclaredRowCountPresent: state.sourceDeclaredRowCount !== undefined,
+    sourceDeclaredRowCount: safePreflightRowCount(state.sourceDeclaredRowCount),
+  };
+}
+
+function fubonGridKind(index: number): FubonGridKind {
+  return index === periodTabs.length ? "unbilled" : "billed";
+}
+
+function fubonGridTerminalEvidence(
+  kind: FubonGridKind,
+  state: GridState,
+  capturedRowCount: number,
+): FubonGridTerminalEvidence | undefined {
+  if (state.providerNoRecord)
+    return kind === "unbilled" && capturedRowCount === 0
+      ? "provider-no-record"
+      : undefined;
+  if (
+    state.currentPage !== "1" ||
+    state.currentPageSize !== String(FUBON_MAX_PAGE_SIZE)
+  )
+    return undefined;
+  if (state.sourceDeclaredRowCount !== undefined)
+    return "source-declared-total";
+  return capturedRowCount < FUBON_MAX_PAGE_SIZE ? "short-page" : undefined;
+}
+
+function buildFubonCanonicalGrid(
+  kind: FubonGridKind,
+  period: string,
+  state: GridState,
+  capturedRowCount: number,
+  dueDateEvidence?: "explicit-date" | "provider-text-status",
+): FubonCreditCardGrid {
+  const terminalEvidence = fubonGridTerminalEvidence(kind, state, capturedRowCount);
+  if (!terminalEvidence)
+    throw new Error(`Fubon ${kind} grid lacks terminal pagination evidence.`);
+  if (terminalEvidence === "provider-no-record")
+    return {
+      kind: "unbilled",
+      period,
+      capturedRowCount: 0,
+      terminal: true,
+      terminalEvidence,
+    };
+  const base = {
+    kind,
+    period,
+    currentPage: Number(state.currentPage),
+    pageSize: Number(state.currentPageSize),
+    maximumPageSize: FUBON_MAX_PAGE_SIZE,
+    capturedRowCount,
+    terminal: true,
+    ...(dueDateEvidence ? { dueDateEvidence } : {}),
+  };
+  if (terminalEvidence === "source-declared-total")
+    return {
+      ...base,
+      terminalEvidence,
+      sourceDeclaredRowCount: state.sourceDeclaredRowCount!,
+      sourceDeclaredScopeRowCount: state.sourceDeclaredRowCount!,
+    };
+  return { ...base, terminalEvidence };
+}
+
+export function buildFubonCanonicalCreditCardCaptures(options: {
+  captureId: string;
+  observedAt: string;
+  statementRows: readonly CsvRow[];
+  unbilledRows: readonly CsvRow[];
+  summaries: readonly IssuerStatementSummary[];
+  gridStates: readonly GridState[];
+  input: FubonCreditCardStatementsInput;
+  panFingerprintKey?: FubonCreditCardPanFingerprintKey;
+}): FubonCreditCardValidatedCapture[] {
+  const allRows = [...options.statementRows, ...options.unbilledRows];
+  const observedCardKeys = new Set(
+    allRows.map(cardKeyForRow).filter((value) => value.length > 0),
+  );
+  // Account authority is always the human-attested portfolio supplied by the
+  // combined workflow. A PAN may be inspected transiently to reconcile a card
+  // instrument, but it is never accepted as the Financial Account identity.
+  const identityContext = options.input.canonicalHumanAttestation;
+  if (!identityContext) {
+    if (allRows.some((row) => fullPanForRow(row) !== undefined))
+      throw new Error("Fubon PAN fingerprint key is unavailable.");
+    return [];
+  }
+  const foreignEvidenceDiagnostics = summarizeFubonForeignEvidence(allRows);
+  const hasBookedCurrencyForeignAmountConflict = allRows.some((row) => {
+    const presence = fubonForeignEvidencePresence(row);
+    return presence.currencyIsBookedCurrency && presence.amountPresent;
+  });
+  if (foreignEvidenceDiagnostics.affectedRowCount > 0)
+    throw new Error(
+      (hasBookedCurrencyForeignAmountConflict
+        ? "Fubon booked-currency marker cannot be paired with foreign amount evidence. "
+        : "Fubon foreign currency and amount evidence must be complete together. ") +
+        `diagnostics=${JSON.stringify(foreignEvidenceDiagnostics)}`,
+    );
+  const expectedPeriodOffsets = periodTabs.map((period) => period.offset);
+  const periodOffsetsHaveExpectedCount =
+    options.input.periodOffsets.length === expectedPeriodOffsets.length;
+  const periodOffsetsHaveExpectedMembers = expectedPeriodOffsets.every((offset) =>
+    options.input.periodOffsets.includes(offset),
+  );
+  const capturedBilledRowCountsForInput = options.summaries.map(
+    (summary) =>
+      options.statementRows.filter(
+        (row) => row.statement_period === summary.period,
+      ).length,
+  );
+  const capturedGridRowCountsForInput = [
+    ...capturedBilledRowCountsForInput,
+    options.unbilledRows.length,
+  ];
+  const gridTerminalEvidence = options.gridStates.map((state, index) =>
+    fubonGridTerminalEvidence(
+      fubonGridKind(index),
+      state,
+      capturedGridRowCountsForInput[index] ?? 0,
+    ),
+  );
+  const gridTerminalFailures = options.gridStates
+    .map((_state, index) => (gridTerminalEvidence[index] === undefined ? index : undefined))
+    .filter((index): index is number => index !== undefined);
+  const summaryPeriods = new Set(
+    options.summaries.map((summary) => summary.period),
+  );
+  const gridShortfalls = statementGridQueryShortfalls(FUBON_STATEMENT_GRID, {
+    billedPeriods: options.summaries.map((summary) => summary.period),
+    terminalGrids: gridTerminalEvidence.map((evidence) => evidence !== undefined),
+  });
+  const observedCardKeysHaveFourDigits =
+    observedCardKeys.size > 0 &&
+    [...observedCardKeys].every((cardKey) => /^\d{4}$/u.test(cardKey));
+  const preflightFailures = [
+    ...(periodOffsetsHaveExpectedCount ? [] : ["period-offset-count"]),
+    ...(periodOffsetsHaveExpectedMembers ? [] : ["period-offset-membership"]),
+    ...(options.input.statementCardLabels.length === 0
+      ? []
+      : ["statement-card-filter"]),
+    ...(options.input.unbilledCardNumbers.length === 0
+      ? []
+      : ["unbilled-card-filter"]),
+    ...gridShortfalls.map((shortfall) => FUBON_PREFLIGHT_GRID_FAILURE[shortfall]),
+    ...(observedCardKeys.size === 0 ? ["observed-card-key-presence"] : []),
+    ...(observedCardKeysHaveFourDigits ? [] : ["observed-card-key-format"]),
+  ];
+  if (preflightFailures.length > 0) {
+    const preflightDiagnostics = {
+      failures: preflightFailures,
+      periodOffsets: options.input.periodOffsets
+        .slice(0, FUBON_PREFLIGHT_PERIOD_OFFSET_DIAGNOSTIC_LIMIT)
+        .map((offset) => (Number.isSafeInteger(offset) ? offset : "invalid")),
+      expectedPeriodOffsets,
+      periodOffsetsHaveExpectedCount,
+      periodOffsetsHaveExpectedMembers,
+      statementCardLabelsEmpty: options.input.statementCardLabels.length === 0,
+      unbilledCardNumbersEmpty: options.input.unbilledCardNumbers.length === 0,
+      statementCardLabelsCount: boundedPreflightCount(
+        options.input.statementCardLabels.length,
+      ),
+      unbilledCardNumbersCount: boundedPreflightCount(
+        options.input.unbilledCardNumbers.length,
+      ),
+      gridCount: boundedPreflightCount(options.gridStates.length),
+      gridTerminalFailureIndices: gridTerminalFailures.slice(
+        0,
+        FUBON_PREFLIGHT_GRID_DIAGNOSTIC_LIMIT,
+      ),
+      gridTerminalFailureCount: boundedPreflightCount(gridTerminalFailures.length),
+      gridCountIsExpected: !gridShortfalls.includes("grid-count"),
+      allGridsHaveTerminalShape: gridTerminalFailures.length === 0,
+      grids: options.gridStates
+        .slice(0, FUBON_PREFLIGHT_GRID_DIAGNOSTIC_LIMIT)
+        .map(preflightGridDiagnostic),
+      summaryCount: boundedPreflightCount(options.summaries.length),
+      uniqueSummaryPeriodCount: boundedPreflightCount(summaryPeriods.size),
+      summaryCountIsExpected: !gridShortfalls.includes("billed-period-count"),
+      summaryPeriodsAreUnique: !gridShortfalls.includes("billed-period-invalid"),
+      observedCardKeyCount: boundedPreflightCount(observedCardKeys.size),
+      observedCardKeysPresent: observedCardKeys.size > 0,
+      observedCardKeysHaveFourDigits,
+    };
+    throw new Error(
+      "Fubon canonical admission requires six unfiltered terminal billed grids plus unbilled. " +
+        `Preflight failures=${preflightFailures.join(",")}; diagnostics=${JSON.stringify(
+          preflightDiagnostics,
+        )}`,
+    );
+  }
+  // Period tabs may be visited in any order. Keep each issuer summary paired
+  // with the grid state collected for that tab, then normalize the pair order
+  // by issuer close date before deriving bounded cycles and completeness.
+  const orderedSummaryEntries = options.summaries
+    .map((summary, index) => ({
+      summary,
+      gridState: options.gridStates[index]!,
+    }))
+    .sort(
+      (left, right) =>
+        right.summary.issueDate.localeCompare(left.summary.issueDate) ||
+        right.summary.period.localeCompare(left.summary.period),
+    );
+  const orderedSummaries = orderedSummaryEntries.map((entry) => entry.summary);
+  const orderedBilledGridStates = orderedSummaryEntries.map(
+    (entry) => entry.gridState,
+  );
+  const capturedPeriods = orderedSummaries.map((summary) => summary.period);
+  const periodRowCounts = capturedPeriods.map(
+    (period) => options.statementRows.filter((row) => row.statement_period === period).length,
+  );
+  if (
+    periodRowCounts.reduce((sum, count) => sum + count, 0) !==
+      options.statementRows.length ||
+    periodRowCounts.some(
+      (rowCount, index) =>
+        orderedBilledGridStates[index]!.sourceDeclaredRowCount !== undefined &&
+        orderedBilledGridStates[index]!.sourceDeclaredRowCount !== rowCount,
+    ) ||
+    (options.gridStates[FUBON_UNBILLED_GRID_INDEX]!.sourceDeclaredRowCount !== undefined &&
+      options.gridStates[FUBON_UNBILLED_GRID_INDEX]!.sourceDeclaredRowCount !== options.unbilledRows.length)
+  )
+    throw new Error(
+      "Fubon grid totals drifted from the complete all-account row partition.",
+    );
+
+  const rowsByInstrument = groupFubonRowsByInstrument(allRows);
+  if ([...rowsByInstrument.groups.values()].some((rows) =>
+    rows.some((row) => !/^\d{4}$/u.test(cardKeyForRow(row))),
+  ))
+    throw new Error("Fubon canonical admission requires an explicit four-digit card key for every row.");
+  const zeroValueRows = new Set(allRows.filter(isZeroValueRow));
+  const admittedRows = allRows.filter((row) => !zeroValueRows.has(row));
+
+  const identityInput: FubonCreditCardCaptureInput["identity"] =
+    {
+      sourceConnectionKey: identityContext.sourceConnectionKey,
+      identityEpochKey: identityContext.identityEpochKey,
+      humanAttestedAccountKey: identityContext.humanAttestedAccountKey,
+    };
+  const resolvedIdentity = resolveFubonCreditCardIdentity(identityInput, {
+    ...(options.panFingerprintKey
+      ? { panFingerprintKey: options.panFingerprintKey }
+      : {}),
+  });
+  const settledStatements = resolveFubonSettledStatementCycles(orderedSummaries);
+  const settledStatementPeriods = new Set(
+    settledStatements.map((statement) => statement.period),
+  );
+
+  const instrumentKeys = new Map(
+    [...rowsByInstrument.groups.keys()].map((groupKey) => [
+      groupKey,
+      fubonCanonicalDigest("fubon-card-instrument-v2", [
+        resolvedIdentity.accountNaturalKey,
+        groupKey,
+      ]),
+    ]),
+  );
+  // Source identity keeps its established per-statement ordinal. The shared
+  // admission layer separately assigns economic-group evidence across these
+  // complete billed and unbilled grids.
+  const periodRanks = new Map(
+    orderedSummaries.map((summary, index) => [summary.period, index]),
+  );
+  const transactionDescriptors = admittedRows.map((row, inputIndex) => {
+    const groupKey = rowsByInstrument.rowGroupKeys.get(row);
+    const instrumentKey = groupKey ? instrumentKeys.get(groupKey) : undefined;
+    if (!instrumentKey) throw new Error("Fubon transaction card instrument is missing.");
+    const period = collapseSourceWhitespace(row.statement_period);
+    const rowStatementKey = fubonStatementKeyForRow(row);
+    const statementKey =
+      rowStatementKey && settledStatementPeriods.has(period)
+        ? rowStatementKey
+        : null;
+    const sourceScopeKey =
+      statementKey || period === "unbilled" || !period
+        ? undefined
+        : fubonCanonicalDigest("fubon-source-only-period-v2", period);
+    const occurrenceScopeKey = statementKey ?? sourceScopeKey ?? "unbilled";
+    const occurrenceGroupKey = fubonTransactionOccurrenceBaseKey(row, instrumentKey);
+    return {
+      row,
+      inputIndex,
+      instrumentKey,
+      statementKey,
+      sourceScopeKey,
+      occurrenceScopeKey,
+      occurrenceGroupKey,
+      sourceIdentityKey: JSON.stringify([occurrenceScopeKey, occurrenceGroupKey]),
+    };
+  });
+  const orderedTransactionDescriptors = transactionDescriptors.slice().sort((left, right) => {
+    const leftPeriod = collapseSourceWhitespace(left.row.statement_period);
+    const rightPeriod = collapseSourceWhitespace(right.row.statement_period);
+    const leftRank = periodRanks.get(leftPeriod) ?? orderedSummaries.length;
+    const rightRank = periodRanks.get(rightPeriod) ?? orderedSummaries.length;
+    if (leftRank !== rightRank) return leftRank - rightRank;
+    if (left.sourceIdentityKey < right.sourceIdentityKey) return -1;
+    if (left.sourceIdentityKey > right.sourceIdentityKey) return 1;
+    return left.inputIndex - right.inputIndex;
+  });
+  const occurrenceScopeKey = opaqueFubonOccurrenceToken([
+    "fubon-credit-card-occurrence-scope-v1",
+    resolvedIdentity.accountNaturalKey,
+  ]);
+  const assigned = assignOccurrenceSlots({
+    rows: orderedTransactionDescriptors,
+    complete: true,
+    scopeKey: (descriptor) => opaqueFubonOccurrenceToken([
+      occurrenceScopeKey,
+      descriptor.occurrenceScopeKey,
+    ]),
+    fingerprint: (descriptor) => opaqueFubonOccurrenceToken([
+      "fubon-credit-card-economic-row-v1",
+      descriptor.occurrenceGroupKey,
+    ]),
+    partitionDate: (descriptor) => isoFubonDate(
+      descriptor.row.consume_date ?? "",
+      "consume date",
+    ),
+    key: (descriptor, ordinal) => buildFubonCreditCardTransactionSourceKey(
+      identityInput,
+      canonicalTransactionForRow(
+        descriptor.row,
+        descriptor.instrumentKey,
+        ordinal - 1,
+        descriptor.statementKey,
+        descriptor.sourceScopeKey,
+      ),
+      options.panFingerprintKey ? { panFingerprintKey: options.panFingerprintKey } : {},
+    ),
+  });
+  const admittedTransactionDescriptors = assigned.map(({ row: descriptor, group }) => {
+    const occurrenceIndex = group.ordinal - 1;
+    return {
+      ...descriptor,
+      occurrenceIndex,
+      transaction: canonicalTransactionForRow(
+        descriptor.row,
+        descriptor.instrumentKey,
+        occurrenceIndex,
+        descriptor.statementKey,
+        descriptor.sourceScopeKey,
+      ),
+    };
+  });
+  const transactions = admittedTransactionDescriptors.map(
+    (descriptor) => descriptor.transaction,
+  );
+  const statementTransactions = admittedTransactionDescriptors.filter(
+    (descriptor) => collapseSourceWhitespace(descriptor.row.statement_period) !== "unbilled",
+  );
+  const sourceRecordsByPeriod = new Map<string, string[]>();
+  for (const descriptor of statementTransactions) {
+    const period = collapseSourceWhitespace(descriptor.row.statement_period);
+    const keys = sourceRecordsByPeriod.get(period) ?? [];
+    keys.push(descriptor.transaction.sourceRecordKey);
+    sourceRecordsByPeriod.set(period, keys);
+  }
+  const statements = settledStatements.map((summary) => {
+    const statementKey = fubonCanonicalDigest("fubon-statement-v2", summary.period);
+    const transactionSourceKeys = sourceRecordsByPeriod.get(summary.period) ?? [];
+    return {
+      statementKey,
+      revisionKey: fubonCanonicalDigest("fubon-statement-revision-v2", [
+        summary,
+        [...transactionSourceKeys].sort(),
+      ]),
+      cycleStart: summary.cycleStart,
+      cycleEnd: summary.cycleEnd,
+      issueDate: summary.issueDate,
+      dueDate: summary.dueDate,
+      currency: "TWD",
+      balance: summary.balance,
+      ...(summary.minimumPayment ? { minimumPayment: summary.minimumPayment } : {}),
+      transactionSourceKeys,
+      evidence: {
+        kind: "issuer-settled-cycle-summary" as const,
+        sourceRecordKey: buildFubonCreditCardStatementEvidenceKey(
+          identityInput,
+          {
+            statementKey,
+            cycleStart: summary.cycleStart,
+            cycleEnd: summary.cycleEnd,
+          },
+          {
+            ...(options.panFingerprintKey
+              ? { panFingerprintKey: options.panFingerprintKey }
+              : {}),
+          },
+        ),
+        settled: true as const,
+      },
+    };
+  });
+  const scopeDates = [
+    ...orderedSummaries.flatMap((summary) => [summary.issueDate, summary.dueDate ?? ""]),
+    ...transactions.flatMap((transaction) => [transaction.consumeDate, transaction.postingDate ?? ""]),
+  ].filter(Boolean).sort();
+  const grids = [
+    ...orderedSummaries.map((summary, index) =>
+      buildFubonCanonicalGrid(
+        "billed",
+        summary.period,
+        orderedBilledGridStates[index]!,
+        periodRowCounts[index]!,
+        summary.dueDate ? "explicit-date" : "provider-text-status",
+      ),
+    ),
+    buildFubonCanonicalGrid(
+      "unbilled",
+      "unbilled",
+      options.gridStates[FUBON_UNBILLED_GRID_INDEX]!,
+      options.unbilledRows.length,
+    ),
+  ];
+  const instruments = [...rowsByInstrument.groups.entries()].flatMap(([groupKey, rows]) => {
+    const instrumentKey = instrumentKeys.get(groupKey)!;
+    const cardKey = cardKeyForRow(rows[0]!);
+    const firstTransaction = transactions.find(
+      (transaction) => transaction.instrumentKey === instrumentKey,
+    );
+    if (firstTransaction)
+      return [instrumentForRows(instrumentKey, cardKey, rows, firstTransaction.sourceRecordKey)];
+    // A card whose only rows are zero-value is not listed, but its rows still
+    // have to name one role.
+    instrumentRoleForRows(cardKey, rows);
+    return [];
+  });
+  const capture: FubonCreditCardCaptureInput = {
+    captureId: `${options.captureId}:${fubonCanonicalDigest(
+      "portfolio-v2",
+      resolvedIdentity.accountNaturalKey,
+    )}`,
+    identity: identityInput,
+    observedAt: options.observedAt,
+    scope: {
+      startDate: scopeDates[0]!,
+      endDate: scopeDates.at(-1)!,
+      completeness: {
+        billedPeriods: capturedPeriods,
+        unbilledIncluded: true,
+        unfiltered: true,
+        terminalGrids: true,
+        rowCountsMatch: true,
+        periodRowCounts,
+        unbilledRowCount: options.unbilledRows.length,
+        recordCount: transactions.length,
+        zeroValueRowCounts: statementGridZeroValueRowCounts(
+          FUBON_STATEMENT_GRID,
+          capturedPeriods,
+          [...zeroValueRows].map(fubonGridPlacement),
+        ),
+        settledSummaryEvidencePresent: true,
+        grids,
+      },
+    },
+    instruments,
+    transactions,
+    statements,
+    relations: [],
+  };
+  return [
+    admitFubonCreditCardCapture(capture, {
+      ...(options.panFingerprintKey
+        ? { panFingerprintKey: options.panFingerprintKey }
+        : {}),
+    }),
+  ];
+}
+
+export async function runFubonCreditCardStatements(
+  page: Page,
+  input: FubonCreditCardProductInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+): Promise<ProductCollectionSummary> {
+  const sourceSnapshot = await readFubonCreditCardSourceSnapshot(page, input, context, product);
+  return stageFubonCreditCard(sourceSnapshot, input, context, product);
+}
+
+export async function readFubonCreditCardSourceSnapshot(
+  page: Page,
+  input: FubonCreditCardStatementsInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+): Promise<FubonCreditCardSourceSnapshot> {
+  const site = fubonEbankSite(page, context);
+  await product.reportActivity("query");
+  const currentUsedCredit = await readFubonCurrentUsedCredit(site, context, product);
+  await product.reportActivity("query");
+  await openStatementDetailsPage(site);
+
+  const statementRows: CsvRow[] = [];
+  const statementPeriods: string[] = [];
+  const summaries: IssuerStatementSummary[] = [];
+  const gridStates: GridState[] = [];
+  const unavailablePeriodOffsets: number[] = [];
+  for await (const probe of iterateFubonStatementPeriodProbes(
+    site,
+    input.periodOffsets,
+  )) {
+    context.signal.throwIfAborted();
+    const { periodOffset, scope, status } = probe;
+    if (status === "temporarily-unavailable") {
+      unavailablePeriodOffsets.push(periodOffset);
+      continue;
+    }
+    if (status === "no-record") continue;
+
+    const periodLabel = await readStatementPeriodLabel(site, scope);
+    statementPeriods.push(periodLabel);
+    await product.reportActivity("query");
+    const statementResult = await readStatementRows(
+      site.frames,
+      scope,
+      periodLabel,
+      input.statementCardLabels,
+      input.canonicalHumanAttestation !== undefined,
+    );
+    statementRows.push(...statementResult.rows);
+    summaries.push(...statementResult.summaries);
+    gridStates.push(await gridState(site.frames, scope));
+  }
+
+  await product.reportActivity("query");
+  const unbilled = await openUnbilledDetailsPage(site);
+  const unbilledRows = await readUnbilledRows(
+    site.frames,
+    unbilled.scope,
+    input.unbilledCardNumbers,
+  );
+  gridStates.push(
+    unbilled.providerNoRecord
+      ? { providerNoRecord: true }
+      : await gridState(site.frames, unbilled.scope),
+  );
+  const sourceSnapshot: FubonCreditCardSourceSnapshot = {
+    ...(currentUsedCredit ? { currentUsedCredit } : {}),
+    statementRows,
+    statementPeriods,
+    summaries,
+    unbilledRows,
+    gridStates,
+    unavailablePeriodOffsets,
+  };
+  context.text.assertIntact(JSON.stringify(sourceSnapshot));
+  return sourceSnapshot;
+}
+
+export async function stageFubonCreditCard(
+  sourceSnapshot: FubonCreditCardSourceSnapshot,
+  input: FubonCreditCardProductInput,
+  context: WorkflowContext,
+  product: ProductCollectionHandle,
+): Promise<ProductCollectionSummary> {
+  const currentUsedCredit = sourceSnapshot.currentUsedCredit;
+  const statementRows = [...sourceSnapshot.statementRows];
+  const statementPeriods = [...sourceSnapshot.statementPeriods];
+  const summaries = [...sourceSnapshot.summaries];
+  const gridStates = [...sourceSnapshot.gridStates];
+  const unavailablePeriodOffsets = [...sourceSnapshot.unavailablePeriodOffsets];
+  const unbilledRows = [...sourceSnapshot.unbilledRows];
+  if (unavailablePeriodOffsets.length > 0)
+    throw new Error(`Fubon credit-card source is incomplete for period offsets ${unavailablePeriodOffsets.join(", ")}.`);
+  const sortedStatementRows = statementRows
+    .slice()
+    .sort(compareRowsByConsumeDateDesc);
+  const sortedUnbilledRows = unbilledRows
+    .slice()
+    .sort(compareRowsByConsumeDateDesc);
+  const cardKeys = [
+    ...new Set(
+      [...sortedStatementRows, ...sortedUnbilledRows]
+        .map(cardKeyForRow)
+        .filter(Boolean),
+    ),
+  ];
+  const capturedGridRowCounts = [
+    ...statementPeriods.map(
+      (period) =>
+        sortedStatementRows.filter((row) => row.statement_period === period).length,
+    ),
+    sortedUnbilledRows.length,
+  ];
+  const isFullCapture =
+    input.periodOffsets.length === periodTabs.length &&
+    statementPeriods.length === periodTabs.length &&
+    gridStates.length === periodTabs.length + 1 &&
+    periodTabs.every((period) => input.periodOffsets.includes(period.offset)) &&
+    unavailablePeriodOffsets.length === 0 &&
+    input.statementCardLabels.length === 0 &&
+    input.unbilledCardNumbers.length === 0 &&
+    gridStates.every(
+      (state, index) =>
+        fubonGridTerminalEvidence(
+          fubonGridKind(index),
+          state,
+          capturedGridRowCounts[index] ?? 0,
+        ) !== undefined,
+    ) &&
+    [...sortedStatementRows, ...sortedUnbilledRows].every(
+      (row) => cardKeyForRow(row).length === 4,
+    );
+  const capture: CaptureMetadata = isFullCapture
+    ? {
+        snapshotMode: "full",
+        captureId: randomUUID(),
+        capturedAt: context.now(),
+        captureKinds: ["billed", "unbilled"],
+        completenessEvidence: {
+          bank: "fubon",
+          periodOffsets: input.periodOffsets,
+          grids: gridStates,
+        },
+      }
+    : {
+        snapshotMode: "partial",
+        completenessEvidence: {
+          bank: "fubon",
+          reason: "scope_or_grid_not_proven_complete",
+          periodOffsets: input.periodOffsets,
+          unavailablePeriodOffsets,
+          grids: gridStates,
+        },
+      };
+
+  const cards = await admitCreditCards(product, () => {
+    if (capture.snapshotMode !== "full")
+      throw new Error("Fubon credit-card source is incomplete for the selected product scope.");
+    const canonicalCaptures = buildFubonCanonicalCreditCardCaptures({
+      captureId: capture.captureId,
+      observedAt: capture.capturedAt,
+      statementRows: sortedStatementRows,
+      unbilledRows: sortedUnbilledRows,
+      summaries,
+      gridStates,
+      input,
+      panFingerprintKey: input.panFingerprintKey,
+    });
+    if (canonicalCaptures.length === 0 &&
+      statementRows.length + unbilledRows.length > 0)
+      throw new Error("Fubon credit-card source has no admissible Canonical Financial Commit capture.");
+    return canonicalCaptures.map((canonical) => ({
+      capture: canonical,
+      request: fubonCreditCardCommandRequest(canonical, fubonCanonicalSpineCapture(canonical)),
+    }));
+  });
+  await stageCanonicalCreditCards(
+    product,
+    cards,
+    currentUsedCredit && { snapshot: fubonCurrentUsedCreditSnapshot, rows: currentUsedCredit },
+  );
+  context.signal.throwIfAborted();
+  return {
+    sourceCaptureCount: statementPeriods.length + 1,
+    rowCount: statementRows.length + unbilledRows.length,
+  };
+}

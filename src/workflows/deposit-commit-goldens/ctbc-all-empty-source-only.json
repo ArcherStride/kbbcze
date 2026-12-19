@@ -1,0 +1,274 @@
+{
+  "executions": [
+    {
+      "options": {
+        "provider": "ctbc",
+        "product": "deposit"
+      },
+      "items": [
+        {
+          "product": "domestic-deposit",
+          "itemKey": "ctbc-uuid-1",
+          "command": {
+            "kind": "financial.source.admit",
+            "request": {
+              "captureId": "ctbc-uuid-1",
+              "integrationNamespace": "ctbc",
+              "sourceConnectionKey": "sha256:k7VCTnfRR5QmleVTD3D631OVYr-GxGDjL7X6lq8jit8",
+              "identityEpoch": "sha256:2d-9qZ9PANBrWNkNX5xzOsFqJIDBJj209J9BZfv52Sw",
+              "stream": "domestic-deposit",
+              "recordKind": "ctbc-domestic-deposit-row-v2",
+              "routeKey": "ctbc/domestic-deposit/capture-evidence-v2",
+              "contractVersion": "capture-evidence-v2",
+              "subjectDigest": "sha256:ecHiF3fsJKKiLV3oc3TcN9-d_VvVo8E_FfQKrZCD3SA",
+              "observedAt": "2026-09-25T20:00:00+08:00",
+              "accountNumber": {
+                "value": "9999_0000_0000_0001",
+                "kind": "depository-account",
+                "evidenceVersion": "ctbc/domestic-deposit/account-number-v1",
+                "sourceField": "accountInfoList.accountId"
+              },
+              "scope": {
+                "startDate": "20260701",
+                "endDate": "20260831",
+                "kind": "bounded-range",
+                "completeness": "complete-range",
+                "ruleVersion": "ctbc/domestic-deposit/capture-evidence-v2"
+              },
+              "pages": [
+                {
+                  "pageOrdinal": 0,
+                  "responseCode": "200",
+                  "rowCount": 0,
+                  "terminal": false,
+                  "metadata": {
+                    "rangeStart": "2026/07/01",
+                    "rangeEnd": "2026/07/31",
+                    "nextKeyState": "empty",
+                    "providerTerminal": true,
+                    "providerCode": "0000",
+                    "providerExplicitNoData": false,
+                    "providerSuccessEmpty": true,
+                    "responseShape": {
+                      "hasRsData": true,
+                      "rsDataKind": "object",
+                      "hasDetailList": true,
+                      "detailListIsArray": true,
+                      "detailListRowCount": 0,
+                      "nextKeyPresent": false
+                    }
+                  }
+                },
+                {
+                  "pageOrdinal": 1,
+                  "responseCode": "200",
+                  "rowCount": 0,
+                  "terminal": true,
+                  "metadata": {
+                    "rangeStart": "2026/08/01",
+                    "rangeEnd": "2026/08/31",
+                    "nextKeyState": "empty",
+                    "providerTerminal": true,
+                    "providerCode": "0000",
+                    "providerExplicitNoData": false,
+                    "providerSuccessEmpty": true,
+                    "responseShape": {
+                      "hasRsData": true,
+                      "rsDataKind": "object",
+                      "hasDetailList": true,
+                      "detailListIsArray": true,
+                      "detailListRowCount": 0,
+                      "nextKeyPresent": false
+                    }
+                  }
+                }
+              ],
+              "records": []
+            }
+          },
+          "provider": "ctbc"
+        },
+        {
+          "product": "domestic-deposit",
+          "itemKey": "ctbc-uuid-2",
+          "command": {
+            "kind": "financial.source.admit",
+            "request": {
+              "captureId": "ctbc-uuid-2",
+              "integrationNamespace": "ctbc",
+              "sourceConnectionKey": "sha256:k7VCTnfRR5QmleVTD3D631OVYr-GxGDjL7X6lq8jit8",
+              "identityEpoch": "sha256:2d-9qZ9PANBrWNkNX5xzOsFqJIDBJj209J9BZfv52Sw",
+              "stream": "domestic-deposit",
+              "recordKind": "ctbc-domestic-deposit-row-v2",
+              "routeKey": "ctbc/domestic-deposit/capture-evidence-v2",
+              "contractVersion": "capture-evidence-v2",
+              "subjectDigest": "sha256:3BZN_hpLhGZR_dQlznth3tXY8Y-lGFalq1y4Vtjfio0",
+              "observedAt": "2026-09-25T20:00:00+08:00",
+              "accountNumber": {
+                "value": "9999_0000_0000_0002",
+                "kind": "depository-account",
+                "evidenceVersion": "ctbc/domestic-deposit/account-number-v1",
+                "sourceField": "accountInfoList.accountId"
+              },
+              "scope": {
+                "startDate": "20260701",
+                "endDate": "20260831",
+                "kind": "bounded-range",
+                "completeness": "complete-range",
+                "ruleVersion": "ctbc/domestic-deposit/capture-evidence-v2",
+                "absenceAuthority": "provider-explicit-no-data"
+              },
+              "pages": [
+                {
+                  "pageOrdinal": 0,
+                  "responseCode": "200",
+                  "rowCount": 0,
+                  "terminal": false,
+                  "metadata": {
+                    "rangeStart": "2026/07/01",
+                    "rangeEnd": "2026/07/31",
+                    "nextKeyState": "empty",
+                    "providerTerminal": true,
+                    "providerCode": "9201",
+                    "providerExplicitNoData": true,
+                    "providerSuccessEmpty": false,
+                    "responseShape": {
+                      "hasRsData": true,
+                      "rsDataKind": "null",
+                      "hasDetailList": false,
+                      "detailListIsArray": false,
+                      "detailListRowCount": null,
+                      "nextKeyPresent": false
+                    }
+                  }
+                },
+                {
+                  "pageOrdinal": 1,
+                  "responseCode": "200",
+                  "rowCount": 0,
+                  "terminal": true,
+                  "metadata": {
+                    "rangeStart": "2026/08/01",
+                    "rangeEnd": "2026/08/31",
+                    "nextKeyState": "empty",
+                    "providerTerminal": true,
+                    "providerCode": "9201",
+                    "providerExplicitNoData": true,
+                    "providerSuccessEmpty": false,
+                    "responseShape": {
+                      "hasRsData": true,
+                      "rsDataKind": "null",
+                      "hasDetailList": false,
+                      "detailListIsArray": false,
+                      "detailListRowCount": null,
+                      "nextKeyPresent": false
+                    }
+                  }
+                }
+              ],
+              "records": []
+            }
+          },
+          "provider": "ctbc"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "stage": "preparation",
+      "outcome": "completed",
+      "code": "input-validated"
+    },
+    {
+      "stage": "authentication",
+      "outcome": "started",
+      "code": "authentication-started"
+    },
+    {
+      "stage": "authentication",
+      "outcome": "completed",
+      "code": "authentication-completed"
+    },
+    {
+      "stage": "collection",
+      "outcome": "started",
+      "code": "deposit-collection-started",
+      "counts": {
+        "activity": "query",
+        "statementType": "deposit"
+      }
+    },
+    {
+      "stage": "decoding",
+      "outcome": "started",
+      "code": "source-decoding-started"
+    },
+    {
+      "stage": "validation",
+      "outcome": "started",
+      "code": "source-validation-started",
+      "counts": {
+        "completed": 0,
+        "total": 2
+      }
+    },
+    {
+      "stage": "validation",
+      "outcome": "started",
+      "code": "canonical-admission-started",
+      "counts": {
+        "completed": 0,
+        "total": 2
+      }
+    },
+    {
+      "stage": "validation",
+      "outcome": "completed",
+      "code": "canonical-admission-completed",
+      "counts": {
+        "completed": 2,
+        "total": 2
+      }
+    },
+    {
+      "stage": "collection",
+      "outcome": "completed",
+      "code": "deposit-collection-completed",
+      "counts": {
+        "completed": 2,
+        "total": 2,
+        "statementType": "deposit"
+      }
+    },
+    {
+      "stage": "decoding",
+      "outcome": "completed",
+      "code": "deposit-source-decoding-completed",
+      "counts": {
+        "completed": 2,
+        "total": 2,
+        "statementType": "deposit"
+      }
+    },
+    {
+      "stage": "validation",
+      "outcome": "completed",
+      "code": "deposit-source-validation-completed",
+      "counts": {
+        "completed": 2,
+        "total": 2,
+        "statementType": "deposit"
+      }
+    },
+    {
+      "stage": "validation",
+      "outcome": "completed",
+      "code": "source-validation-completed",
+      "counts": {
+        "completed": 2,
+        "total": 2
+      }
+    }
+  ]
+}

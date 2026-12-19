@@ -1,0 +1,327 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import type { Frame, Page } from "playwright";
+import { resolveVerificationStage } from "../lib/automation/verification-stage.ts";
+
+const {
+  isYuantaSignedIn,
+  yuantaBankCaptchaAssistanceStage,
+  yuantaSourceConnectionScope,
+  deriveYuantaSourceConnectionKey,
+} = await import("./yuanta-auth.ts");
+const { frameScope } = await import("./frame-scope.ts");
+const { deriveSourceConnectionIdentityKey } =
+  await import("../ledger/canonical/source-connection-identity.ts");
+const { canonicalLoanSourceIdentity } =
+  await import("../ledger/canonical/loan-financial.ts");
+
+type FakeFrame = {
+  frameName: string;
+  frameUrl: string;
+  marker: "navigation" | "logout" | "none" | "login";
+  url: () => string;
+  loginVisibility: boolean[];
+  locator: (selector: string) => {
+    count: () => Promise<number>;
+    isVisible: () => Promise<boolean>;
+    nth: (index: number) => {
+      isVisible: () => Promise<boolean>;
+    };
+    first: () => {
+      count: () => Promise<number>;
+      isVisible: () => Promise<boolean>;
+    };
+  };
+};
+
+function fakeFrame(
+  frameName: string,
+  marker: FakeFrame["marker"],
+  frameUrl = "https://ebank.yuantabank.com.tw/nib/tx/home",
+  loginVisibility = [true],
+): FakeFrame {
+  return {
+    frameName,
+    frameUrl,
+    marker,
+    url: () => frameUrl,
+    loginVisibility,
+    locator: (selector: string) => {
+      const isLoginSelector =
+        marker === "login" &&
+        /custidMask|custnoInput|custcode|gcode/.test(selector);
+      const matches =
+        marker === "navigation"
+          ? /doAction|menuaction|menu_|\/nib\/tx\//.test(selector)
+          : marker === "logout"
+            ? /logout|btnLogout/.test(selector)
+            : isLoginSelector;
+      const visibleValues = isLoginSelector ? loginVisibility : [matches];
+      const locator = {
+        count: async () => (matches ? visibleValues.length : 0),
+        isVisible: async () => visibleValues[0] ?? false,
+        nth: (index: number) => ({
+          isVisible: async () => visibleValues[index] ?? false,
+        }),
+        first: () => locator,
+      };
+      return locator;
+    },
+  };
+}
+
+/** A scope no run cancels, for probing a fake page. */
+const unbound = (page: Page) => frameScope(page, new AbortController().signal);
+
+function fakePage(
+  frames: FakeFrame[],
+  pageUrl = "https://ebank.yuantabank.com.tw/nib/tx/home",
+): Page {
+  return {
+    url: () => pageUrl,
+    frames: () => frames,
+    frame: ({ name }: { name: string }) =>
+      frames.find((frame) => frame.frameName === name) ?? null,
+  } as unknown as Page;
+}
+
+test("shared Yuanta signed-in probe accepts bank navigation without cid", async () => {
+  const page = fakePage([
+    fakeFrame("fmenu", "navigation"),
+    fakeFrame("fmain", "none"),
+  ]);
+  assert.equal(await isYuantaSignedIn(unbound(page)), true);
+});
+
+test("shared Yuanta signed-in probe accepts a bank logout marker", async () => {
+  const page = fakePage([
+    fakeFrame("fmenu", "none"),
+    fakeFrame("fmain", "logout"),
+  ]);
+  assert.equal(await isYuantaSignedIn(unbound(page)), true);
+});
+
+test("shared Yuanta signed-in probe rejects stale frames without bank evidence", async () => {
+  const page = fakePage([
+    fakeFrame("fmenu", "none"),
+    fakeFrame("fmain", "none"),
+  ]);
+  assert.equal(await isYuantaSignedIn(unbound(page)), false);
+});
+
+test("shared Yuanta signed-in probe rejects NotAuth and timeout documents", async () => {
+  for (const frameUrl of [
+    "https://ebank.yuantabank.com.tw/nib/common/NotAuth.jsp?type=timeout",
+    "https://ebank.yuantabank.com.tw/nib/common/error/NotAuth.jsp?type=dupLogin",
+  ]) {
+    const page = fakePage([
+      fakeFrame("fmenu", "navigation", frameUrl),
+      fakeFrame("fmain", "logout"),
+    ]);
+    assert.equal(await isYuantaSignedIn(unbound(page)), false, frameUrl);
+  }
+});
+
+test("shared Yuanta signed-in probe rejects a visible login frame", async () => {
+  const page = fakePage([
+    fakeFrame("main", "login"),
+    fakeFrame("fmenu", "navigation"),
+    fakeFrame("fmain", "logout"),
+  ]);
+  assert.equal(await isYuantaSignedIn(unbound(page)), false);
+});
+
+test("shared Yuanta signed-in probe rejects external or mixed-origin shells", async () => {
+  const cases = [
+    fakePage(
+      [
+        fakeFrame(
+          "fmenu",
+          "navigation",
+          "https://evil.example.test/nib/tx/home",
+        ),
+        fakeFrame("fmain", "logout"),
+      ],
+      "https://ebank.yuantabank.com.tw/nib/tx/home",
+    ),
+    fakePage(
+      [
+        fakeFrame("fmenu", "navigation"),
+        fakeFrame("fmain", "logout", "https://evil.example.test/nib/tx/home"),
+      ],
+      "https://ebank.yuantabank.com.tw/nib/tx/home",
+    ),
+    fakePage(
+      [fakeFrame("fmenu", "navigation"), fakeFrame("fmain", "logout")],
+      "https://evil.example.test/nib/tx/home",
+    ),
+  ];
+  for (const page of cases) {
+    assert.equal(await isYuantaSignedIn(unbound(page)), false);
+  }
+});
+
+test("shared Yuanta signed-in probe checks every visible login field", async () => {
+  const page = fakePage([
+    fakeFrame("main", "login", undefined, [false, true]),
+    fakeFrame("fmenu", "navigation"),
+    fakeFrame("fmain", "logout"),
+  ]);
+  assert.equal(await isYuantaSignedIn(unbound(page)), false);
+});
+
+test("shared Yuanta CAPTCHA seam publishes a digit text challenge for the observed GOTP image", async () => {
+  const selectors: string[] = [];
+  const loginFrame = {
+    locator: (selector: string) => {
+      selectors.push(selector);
+      const locator = {
+        boundingBox: async () =>
+          selector === "#gcode"
+            ? { x: 120, y: 537, width: 150, height: 50 }
+            : { x: 13, y: 537, width: 107, height: 50 },
+        first: () => locator,
+      };
+      return locator;
+    },
+  } as unknown as Frame;
+  const contract = await resolveVerificationStage(yuantaBankCaptchaAssistanceStage(loginFrame));
+
+  assert.deepEqual(selectors, ["#gcode", 'img[src*="GOTP"]:visible']);
+  assert.equal(contract.challengeKind, "text-captcha");
+  assert.equal(contract.charset, "digits");
+  assert.deepEqual(contract.ocrAttemptPlan, [{ recognizer: "ddddocr" }]);
+  assert.equal(contract.solverConfidenceThreshold, 0.99);
+  assert.equal(contract.expectedAnswerLength, 6);
+  assert.deepEqual(contract.challengeImageRegion, {
+    id: "captcha-image",
+    label: "CAPTCHA image",
+    semanticId: "yuanta-bank.login.captcha-image",
+    rect: { x: 13, y: 537, width: 107, height: 50 },
+  });
+  assert.equal(
+    contract.targets[0]?.semanticId,
+    "yuanta-bank.login.captcha-input",
+  );
+  assert.deepEqual(contract.targets[0]?.rect, {
+    x: 120,
+    y: 537,
+    width: 150,
+    height: 50,
+  });
+});
+
+test("Yuanta product workflows derive one stable source connection from one login identity", () => {
+  const credentials = {
+    yuanta_user_id: " user-001 ",
+    yuanta_account: " main-account ",
+    yuanta_password: "password-one",
+  };
+  const scope = yuantaSourceConnectionScope(credentials);
+  assert.equal(scope, "USER-001\u0000MAIN-ACCOUNT");
+
+  const sameLoginAfterPasswordRotation = yuantaSourceConnectionScope({
+    ...credentials,
+    yuanta_password: "password-two",
+  });
+  assert.equal(sameLoginAfterPasswordRotation, scope);
+  assert.equal(
+    deriveSourceConnectionIdentityKey("yuanta", scope),
+    deriveSourceConnectionIdentityKey("yuanta", sameLoginAfterPasswordRotation),
+  );
+  assert.equal(
+    deriveYuantaSourceConnectionKey(credentials),
+    deriveSourceConnectionIdentityKey("yuanta", scope),
+    "Yuanta product workflows must use the shared canonical source key",
+  );
+  assert.equal(
+    canonicalLoanSourceIdentity("yuanta", scope, "loan-001")
+      .sourceConnectionKey,
+    deriveSourceConnectionIdentityKey("yuanta", scope),
+  );
+
+  const otherLoginScope = yuantaSourceConnectionScope({
+    ...credentials,
+    yuanta_user_id: "other-user",
+  });
+  assert.notEqual(
+    deriveSourceConnectionIdentityKey("yuanta", scope),
+    deriveSourceConnectionIdentityKey("yuanta", otherLoginScope),
+  );
+
+  // Session, solver, OTP and query-range values are intentionally not
+  // accepted by this helper, so changing those runtime details cannot create
+  // another source connection key.
+  assert.equal(
+    yuantaSourceConnectionScope({
+      ...credentials,
+      yuanta_password: "password-one",
+    }),
+    scope,
+  );
+  assert.equal(
+    deriveYuantaSourceConnectionKey({
+      ...credentials,
+      yuanta_password: "rotated-password",
+    }),
+    deriveYuantaSourceConnectionKey(credentials),
+    "password changes must not change Source Connection identity",
+  );
+  assert.equal(
+    deriveYuantaSourceConnectionKey({
+      yuanta_user_id: credentials.yuanta_user_id,
+      yuanta_account: credentials.yuanta_account,
+    }),
+    deriveYuantaSourceConnectionKey(credentials),
+    "session/query details are not part of the Source Connection input",
+  );
+});
+
+test("Yuanta stable login scope owns one shared field definition", async () => {
+  const authSource = await readFile(
+    new URL("./yuanta-auth.ts", import.meta.url),
+    "utf8",
+  );
+  assert.equal(authSource.match(/name: "yuanta_user_id"/gu)?.length, 1);
+  assert.equal(authSource.match(/name: "yuanta_account"/gu)?.length, 1);
+  assert.match(authSource, /yuantaStableLoginFields\(credentials\)/u);
+});
+
+test("the Vite production auth loader uses current bank shell evidence", async () => {
+  const { createServer } = await import("vite");
+  const server = await createServer({
+    configFile: false,
+    cacheDir: "/tmp/octopus-beak-yuanta-auth-check",
+    server: { middlewareMode: true },
+    appType: "custom",
+    logLevel: "silent",
+  });
+  try {
+    const module = await server.ssrLoadModule("/src/workflows/yuanta-auth.ts");
+    assert.equal(
+      await module.isYuantaSignedIn(
+        unbound(fakePage([
+          fakeFrame("fmenu", "navigation"),
+          fakeFrame("fmain", "none"),
+        ])),
+      ),
+      true,
+    );
+    assert.equal(
+      await module.isYuantaSignedIn(
+        unbound(fakePage([
+          fakeFrame(
+            "fmenu",
+            "navigation",
+            "https://ebank.yuantabank.com.tw/nib/common/error/NotAuth.jsp?type=timeout",
+          ),
+          fakeFrame("fmain", "logout"),
+        ])),
+      ),
+      false,
+    );
+  } finally {
+    await server.close();
+  }
+});

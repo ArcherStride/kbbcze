@@ -1,0 +1,295 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import type { AssetsPageDto } from "../../lib/assets/types.ts";
+import type { LiabilitiesPageDto } from "../../lib/liabilities/types.ts";
+import type { OverviewHoldingPriceDto, OverviewPageDto } from "../../lib/overview/types.ts";
+import { isProductAccount, mapCanonicalCreditCard, mapCanonicalProduct } from "../../lib/shared-ledger/server/canonical-product.ts";
+import { currentNetPosition, valuationDateFor } from "../../lib/shared-ledger/twd-valuation.ts";
+import type { AccountRowDto, CurrencyAmountDto, NetPositionDto, OverviewSummaryDto } from "../../lib/shared-ledger/types.ts";
+import { indexExchangeRates } from "../../lib/shared-money/exchange-rates.ts";
+import { taipeiDate } from "../../lib/time/timezone.ts";
+import type {
+  CanonicalOverviewAmount,
+  CanonicalOverviewCurrentQueryResult,
+  CanonicalOverviewExpectedSource,
+} from "../canonical/canonical-overview-query.ts";
+import type { ExchangeRateRecord } from "../exchange-rates.ts";
+import { readPGliteDailyHistoryWithAccounts, type PGliteDailyHistory } from "./daily-history.ts";
+import { readExchangeRateRows } from "./exchange-rate-rows.ts";
+import { readPGliteHoldingPrices, type PGliteHoldingPrice } from "./holding-prices.ts";
+import { addKeepingScale, exactToNumber, negateExact } from "../../lib/shared-money/exact-money.ts";
+import {
+  createPGliteCanonicalOverviewQuery,
+  selectPGliteOverviewAssets,
+  selectPGliteOverviewLiabilities,
+} from "./overview.ts";
+import {
+  countableWithRates,
+  summaryMarkers,
+  withBalanceSeriesHistory,
+  type SummaryMarker,
+} from "./outside-counting.ts";
+import { readOutsideFinancialData, type OutsideFinancialData, type OutsideScope } from "./outside-financial-data.ts";
+import type { PGliteStore, PGliteTransaction } from "./transaction.ts";
+
+/**
+ * The Overview, Assets and Liabilities pages, each composed from one read
+ * snapshot. The caller supplies the reader, so it owns the transaction.
+ */
+
+type PGliteReader = Pick<PGliteStore, "query"> | Pick<PGliteTransaction, "query">;
+
+export type FinancialPageScope = OutsideScope & Readonly<{
+  expectedSources: readonly CanonicalOverviewExpectedSource[];
+}>;
+
+type Trace = NonNullable<CurrencyAmountDto["traces"]>[number];
+type AggregatedAmount = { exact: { coefficient: string; scale: number }; traces: Trace[] };
+
+function exactAmountToDto(amount: CanonicalOverviewAmount): CurrencyAmountDto {
+  return {
+    currency: amount.currency,
+    value: exactToNumber(amount.exact),
+    exact: { ...amount.exact },
+    traces: amount.traces.map((trace) => ({ ...trace })),
+  };
+}
+
+function accumulateAmount(
+  target: Map<string, AggregatedAmount>,
+  currency: string,
+  exact: AggregatedAmount["exact"],
+  traces: readonly Trace[],
+): void {
+  const current = target.get(currency);
+  if (!current) target.set(currency, { exact: { ...exact }, traces: [...traces] });
+  else {
+    // Keeps the operands' scale: summary amounts show the decimals their sources reported (ADR 0069).
+    current.exact = addKeepingScale(current.exact, exact);
+    current.traces.push(...traces);
+  }
+}
+
+function aggregateAmounts(accounts: readonly AccountRowDto[]): Map<string, AggregatedAmount> {
+  const result = new Map<string, AggregatedAmount>();
+  for (const account of accounts) {
+    for (const amount of account.amountLines) {
+      if (!amount.exact) continue;
+      accumulateAmount(result, amount.currency, amount.exact, amount.traces ?? []);
+    }
+  }
+  return result;
+}
+
+function amountLines(amounts: Map<string, AggregatedAmount>): CurrencyAmountDto[] {
+  return [...amounts.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([currency, value]) => ({
+    currency,
+    value: exactToNumber(value.exact),
+    exact: value.exact,
+    traces: value.traces,
+  }));
+}
+
+function addSigned(
+  target: Map<string, AggregatedAmount>,
+  source: Map<string, AggregatedAmount>,
+  sign: 1 | -1,
+): void {
+  for (const [currency, value] of source) {
+    accumulateAmount(target, currency, sign === 1 ? value.exact : negateExact(value.exact), value.traces);
+  }
+}
+
+function netPosition(
+  accounts: readonly AccountRowDto[],
+  net: Map<string, AggregatedAmount>,
+  valuationDate: string,
+  rates: readonly ExchangeRateRecord[],
+  markers: SummaryMarker,
+): NetPositionDto {
+  const current = currentNetPosition(accounts, indexExchangeRates(rates), valuationDate);
+  const incomplete = markers.incomplete === true;
+  return current.value === null
+    ? { display: "native", amounts: amountLines(net), provenance: markers.provenance, incomplete }
+    : {
+      display: "converted",
+      twd: current.value,
+      unconvertedCurrencies: current.unconvertedCurrencies,
+      provenance: current.provenance,
+      incomplete,
+    };
+}
+
+function overviewSummary(
+  accounts: readonly AccountRowDto[],
+  valuationDate: string,
+  rates: readonly ExchangeRateRecord[],
+): OverviewSummaryDto {
+  const liabilities = accounts.filter((account) => account.group === "liability");
+  const assetTotals = aggregateAmounts(accounts.filter((account) => account.group === "asset"));
+  const investmentTotals = aggregateAmounts(accounts.filter((account) => account.group === "investment"));
+  const liabilityTotals = aggregateAmounts(liabilities);
+  const net = new Map<string, AggregatedAmount>();
+  addSigned(net, assetTotals, 1);
+  addSigned(net, investmentTotals, 1);
+  addSigned(net, liabilityTotals, -1);
+  const assetValue = new Map<string, AggregatedAmount>();
+  addSigned(assetValue, assetTotals, 1);
+  addSigned(assetValue, investmentTotals, 1);
+  const markers = summaryMarkers(accounts);
+  return {
+    net: netPosition(accounts, net, valuationDate, rates, markers.net),
+    assets: { amounts: amountLines(assetValue), ...markers.assets },
+    liabilities: { amounts: amountLines(liabilityTotals), ...markers.liabilities },
+  };
+}
+
+function mapOverview(
+  result: CanonicalOverviewCurrentQueryResult,
+  rates: readonly ExchangeRateRecord[],
+  history: PGliteDailyHistory,
+  prices: readonly PGliteHoldingPrice[],
+  outsideAccounts: readonly AccountRowDto[],
+  valuationDate: string,
+): OverviewPageDto {
+  const projection = result.projection;
+  const canonicalAccounts: AccountRowDto[] = projection.accounts.map((account) => ({
+    id: account.id,
+    canonicalAccountId: account.id,
+    label: account.label,
+    institution: account.institution,
+    institutionKey: account.institutionKey,
+    ...(account.viaSource ? { viaSource: account.viaSource } : {}),
+    product: account.product,
+    group: account.group,
+    kind: account.kind,
+    amountLines: account.amounts.map(exactAmountToDto),
+    marginAmountLines: account.marginAmounts.map(exactAmountToDto),
+    transactionCount: account.transactionCount,
+    assetPositionCount: account.positions.length,
+    lastUpdated: account.observedAt ? taipeiDate(account.observedAt) : null,
+    valueAvailability: account.availability,
+    ...(account.creditCard ? { creditCard: mapCanonicalCreditCard(account.creditCard) } : {}),
+  }));
+  const accounts = [...canonicalAccounts, ...outsideAccounts];
+  return {
+    availability: projection.availability,
+    coverage: projection.availability === "unavailable" ? "unavailable" : projection.sourceGaps.length > 0 || projection.availability !== "available" ? "partial" : "complete",
+    historyAvailability: history.dailyHistory.length > 0 ? "available" : "unavailable",
+    sourceGaps: projection.sourceGaps.map((gap) => ({ ...gap })),
+    importedAt: projection.importedAt,
+    summary: overviewSummary(accounts, valuationDate, rates),
+    dailyHistory: history.dailyHistory.map((row) => ({ ...row })),
+    dailyHistoryByAccount: history.dailyHistoryByAccount,
+    accounts,
+    holdingPrices: holdingPricesForPositions(projection.positions, prices),
+    exchangeRates: rates.map(({ rateDate, currency, twdPerUnit }) => ({ rateDate, currency, twdPerUnit })),
+    valuationDate,
+  };
+}
+
+function holdingPricesForPositions(
+  positions: CanonicalOverviewCurrentQueryResult["projection"]["positions"],
+  prices: readonly PGliteHoldingPrice[],
+): OverviewHoldingPriceDto[] {
+  const byPosition = new Map<string, PGliteHoldingPrice[]>();
+  for (const price of prices) {
+    const key = `${price.accountId}:${price.securityId}`;
+    byPosition.set(key, [...(byPosition.get(key) ?? []), price]);
+  }
+  return positions.map((position) => {
+    const observations = byPosition.get(position.id) ?? [];
+    return {
+      accountId: position.accountId,
+      symbol: position.symbol,
+      name: position.name,
+      kind: position.kind,
+      cash: observations.some((observation) => observation.securityType === "cash"),
+      currency: observations.at(-1)?.currency ?? position.currency,
+      observations: observations.map(({ date, price }) => ({ date, price })),
+    };
+  });
+}
+
+
+function readHeldCurrencyRates(
+  reader: PGliteReader,
+  result: CanonicalOverviewCurrentQueryResult,
+  history: PGliteDailyHistory,
+  outside: OutsideFinancialData,
+): Promise<ExchangeRateRecord[]> {
+  const currencies = [...new Set([
+    ...result.projection.positions.map((position) => position.currency),
+    ...result.projection.accounts.flatMap((account) => account.amounts.map((amount) => amount.currency)),
+    ...history.dailyHistory.flatMap((row) => [
+      ...row.netAssets,
+      ...row.assets,
+      ...row.liabilities,
+    ].map((amount) => amount.currency)),
+    ...outside.accounts.flatMap((account) => account.amountLines.map((amount) => amount.currency)),
+    ...outside.series.flatMap((series) => series.points.map((point) => point.currency)),
+  ].filter((currency) => currency !== "TWD" && currency !== "UNKNOWN"))];
+  return readExchangeRateRows(reader, currencies);
+}
+
+async function readHistoryWithOutside(
+  reader: PGliteReader,
+  result: CanonicalOverviewCurrentQueryResult,
+  scope: FinancialPageScope,
+) {
+  const canonical = await readPGliteDailyHistoryWithAccounts(
+    reader,
+    result.projection.knowledgePoint,
+    result.projection.accounts,
+  );
+  const outside = await readOutsideFinancialData(reader, scope);
+  const rates = await readHeldCurrencyRates(reader, result, canonical, outside);
+  const history = withBalanceSeriesHistory(canonical, outside.series, countableWithRates(rates));
+  // Decided once here so the Net position and every renderer figure on a page use the same rates (ADR 0095).
+  const valuationDate = valuationDateFor(history.dailyHistory, rates, scope.today);
+  return { canonical, history, outside, rates, valuationDate };
+}
+
+export async function readOverviewPage(reader: PGliteReader, scope: FinancialPageScope): Promise<OverviewPageDto> {
+  const result = await createPGliteCanonicalOverviewQuery(reader, { expectedSources: scope.expectedSources }).current();
+  const { history, outside, rates, valuationDate } = await readHistoryWithOutside(reader, result, scope);
+  const prices = await readPGliteHoldingPrices(reader, result.projection.knowledgePoint);
+  return mapOverview(result, rates, history, prices, outside.accounts, valuationDate);
+}
+
+async function readProductPage(
+  reader: PGliteReader,
+  scope: FinancialPageScope,
+  product: "assets" | "liabilities",
+) {
+  const result = await createPGliteCanonicalOverviewQuery(reader, { expectedSources: scope.expectedSources }).current();
+  const { canonical, history, outside, rates, valuationDate } = await readHistoryWithOutside(reader, result, scope);
+  const projection = product === "assets"
+    ? selectPGliteOverviewAssets(result.projection)
+    : selectPGliteOverviewLiabilities(result.projection);
+  const productDto = mapCanonicalProduct(projection, product, canonical);
+  const outsideAccounts = outside.accounts.filter((account) => isProductAccount(product, account));
+  // Without canonical accounts or expected sources the page is "empty", but preview or manual rows still fill it.
+  const filled = productDto.availability === "empty" && outsideAccounts.length > 0
+    ? { availability: "available" as const, coverage: "complete" as const }
+    : {};
+  return {
+    ...productDto,
+    ...filled,
+    accounts: [...productDto.accounts, ...outsideAccounts],
+    dailyHistory: history.dailyHistory.map((row) => ({ ...row })),
+    dailyHistoryByAccount: {
+      ...productDto.dailyHistoryByAccount,
+      ...Object.fromEntries(outsideAccounts.map((account) => [account.id, history.dailyHistoryByAccount[account.id] ?? []])),
+    },
+    exchangeRates: rates.map(({ rateDate, currency, twdPerUnit }) => ({ rateDate, currency, twdPerUnit })),
+    valuationDate,
+  };
+}
+
+export function readAssetsPage(reader: PGliteReader, scope: FinancialPageScope): Promise<AssetsPageDto> {
+  return readProductPage(reader, scope, "assets");
+}
+
+export function readLiabilitiesPage(reader: PGliteReader, scope: FinancialPageScope): Promise<LiabilitiesPageDto> {
+  return readProductPage(reader, scope, "liabilities");
+}

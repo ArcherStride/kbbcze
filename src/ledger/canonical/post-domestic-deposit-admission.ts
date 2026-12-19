@@ -1,0 +1,560 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { isCalendarDay } from "../../lib/time/calendar-date.ts";
+import { isTaipeiInstant } from "../../lib/time/timezone.ts";
+import { canonicalDigest } from "./canonical-digest.ts";
+import {
+  assignCanonicalFinancialDepositOccurrenceGroups,
+  admitCanonicalFinancialDepositCapture,
+  type CanonicalFinancialDepositRecord,
+} from "./canonical-financial-deposit-admission.ts";
+import { DepositAdmissionRefused, type DepositVerdict } from "./deposit-verdict.ts";
+import { combineDomesticDepositDescription } from "./domestic-deposit-description.ts";
+import {
+  POST_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_ROUTE,
+  POST_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_VERSION,
+  POST_HUMAN_ATTESTED_V1_MANIFEST,
+  isPostHumanAttestedV1Manifest,
+  postHumanAttestedIdentityEpochKey,
+  type PostHumanAttestedV1Manifest,
+} from "./post-human-attestation-contract.ts";
+
+
+export const POST_DOMESTIC_DEPOSIT_EVIDENCE_VERSION =
+  "capture-evidence-v1" as const;
+export const POST_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_READINESS =
+  "canonical-human-attested" as const;
+export const POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY =
+  POST_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_ROUTE;
+export const POST_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION =
+  POST_DOMESTIC_DEPOSIT_HUMAN_ATTESTED_V1_VERSION;
+export const POST_DOMESTIC_DEPOSIT_FINANCIAL_CURRENCY = "TWD" as const;
+export const POST_DOMESTIC_DEPOSIT_FINANCIAL_COMPLETENESS_BASIS =
+  "accepted-range-terminal-http-200-nonempty-item" as const;
+
+export type PostDomesticDepositCaptureRow = {
+  rowOrdinal: number;
+  values: string[];
+  directionFlag: "inflow" | "outflow" | "unknown";
+};
+
+export type PostDomesticDepositCaptureEvidence = {
+  evidenceVersion: typeof POST_DOMESTIC_DEPOSIT_EVIDENCE_VERSION;
+  source: "post";
+  product: "domestic-deposit";
+  providerGuaranteed: false;
+  observedAt: string;
+  account: {
+    value: string;
+    accountNumber?: PostDomesticDepositAccountNumberEvidence;
+  };
+  queryRange: { startDate: string; endDate: string };
+  response: {
+    httpStatus: number;
+    itemShape: "array" | "single" | "absent";
+    rows: PostDomesticDepositCaptureRow[];
+    terminal: true;
+  };
+  provenance: {
+    source: "ipost-esoaf-eb100200-inquire";
+    responseBodyRetained: false;
+    semantics: "unresolved";
+  };
+};
+
+export const POST_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION =
+  "post/domestic-deposit/account-number-v1" as const;
+
+export type PostDomesticDepositAccountNumberEvidence = Readonly<{
+  value: string;
+  kind: "depository-account";
+  evidenceVersion: typeof POST_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION;
+  sourceField: "request.body._USER_ID";
+}>;
+
+export function derivePostDomesticDepositAccountNumberEvidence(
+  accountId: string,
+): PostDomesticDepositAccountNumberEvidence | null {
+  const value = accountId.trim().normalize("NFKC");
+  if (!/^\d{6,24}$/.test(value)) return null;
+  return {
+    value,
+    kind: "depository-account",
+    evidenceVersion: POST_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION,
+    sourceField: "request.body._USER_ID",
+  };
+}
+
+export type PostDomesticDepositValidatedEvidence =
+  PostDomesticDepositCaptureEvidence & {
+    readonly __postDomesticDepositValidated: unique symbol;
+  };
+
+export type PostDomesticDepositAdmission =
+  | {
+      status: "admissible";
+      capture: PostDomesticDepositValidatedEvidence;
+      diagnostics: readonly string[];
+    }
+  | {
+      status: "rejected";
+      capture: null;
+      diagnostics: readonly string[];
+    };
+
+const VALIDATED_POST_EVIDENCE =
+  new WeakSet<PostDomesticDepositCaptureEvidence>();
+const SHA256_TOKEN = /^sha256:[A-Za-z0-9_-]{43}$/;
+const SLASH_DATE = /^\d{4}\/\d{2}\/\d{2}$/;
+const LOCAL_SECOND = /^\d{2}:\d{2}:\d{2}$/;
+
+function normalizedCell(value: string): string {
+  return value
+    .replace(/[\u00a0\u3000]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function validCalendarDate(value: string): boolean {
+  if (!SLASH_DATE.test(value)) return false;
+  const [year, month, day] = value.split("/").map(Number);
+  return isCalendarDay(year!, month!, day!);
+}
+
+function validLocalSecond(value: string): boolean {
+  if (!LOCAL_SECOND.test(value)) return false;
+  const [hour, minute, second] = value.split(":").map(Number);
+  return hour! < 24 && minute! < 60 && second! < 60;
+}
+
+function validAmount(value: string): boolean {
+  const clean = normalizedCell(value).replace(/,/g, "");
+  return clean === "" || /^\d+(?:\.\d+)?$/.test(clean);
+}
+
+function isNonZeroAmount(value: string): boolean {
+  const clean = normalizedCell(value).replace(/,/g, "");
+  return clean !== "" && Number(clean) !== 0;
+}
+
+export function admitPostDomesticDepositCaptureEvidence(
+  capture: unknown,
+): PostDomesticDepositAdmission {
+  const diagnostics: string[] = [];
+  const candidate =
+    capture !== null && typeof capture === "object"
+      ? (capture as Partial<PostDomesticDepositCaptureEvidence>)
+      : null;
+  if (
+    candidate?.evidenceVersion !== POST_DOMESTIC_DEPOSIT_EVIDENCE_VERSION ||
+    candidate.source !== "post" ||
+    candidate.product !== "domestic-deposit" ||
+    candidate.providerGuaranteed !== false
+  )
+    diagnostics.push("contract-invalid");
+  if (!isTaipeiInstant(candidate?.observedAt)) diagnostics.push("observed-at-invalid");
+  if (
+    typeof candidate?.account?.value !== "string" ||
+    !normalizedCell(candidate.account.value)
+  )
+    diagnostics.push("account-invalid");
+  const accountNumber = candidate?.account?.accountNumber;
+  if (
+    accountNumber !== undefined &&
+    (accountNumber === null ||
+      typeof accountNumber !== "object" ||
+      accountNumber.kind !== "depository-account" ||
+      accountNumber.evidenceVersion !==
+        POST_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION ||
+      accountNumber.sourceField !== "request.body._USER_ID" ||
+      typeof accountNumber.value !== "string" ||
+      !/^\d{6,24}$/.test(accountNumber.value) ||
+      accountNumber.value !== normalizedCell(candidate?.account?.value ?? ""))
+  )
+    diagnostics.push("account-invalid");
+  if (
+    typeof candidate?.queryRange?.startDate !== "string" ||
+    typeof candidate.queryRange.endDate !== "string" ||
+    !validCalendarDate(candidate.queryRange.startDate) ||
+    !validCalendarDate(candidate.queryRange.endDate) ||
+    candidate.queryRange.startDate > candidate.queryRange.endDate
+  )
+    diagnostics.push("query-range-invalid");
+  if (candidate?.response?.httpStatus !== 200)
+    diagnostics.push("response-status-invalid");
+  if (
+    candidate?.response?.itemShape !== "array" &&
+    candidate?.response?.itemShape !== "single" &&
+    candidate?.response?.itemShape !== "absent"
+  )
+    diagnostics.push("response-shape-invalid");
+  if (candidate?.response?.terminal !== true)
+    diagnostics.push("terminal-invalid");
+  const rows = candidate?.response?.rows;
+  if (!Array.isArray(rows)) {
+    diagnostics.push("rows-invalid");
+  } else {
+    if (candidate?.response?.itemShape === "absent" && rows.length !== 0)
+      diagnostics.push("response-row-conflict");
+    if (candidate?.response?.itemShape !== "absent" && rows.length === 0)
+      diagnostics.push("response-row-conflict");
+    if (candidate?.response?.itemShape === "absent")
+      diagnostics.push("empty-scope-unproven");
+    for (const [index, row] of rows.entries()) {
+      if (row === null || typeof row !== "object") {
+        diagnostics.push("row-invalid");
+        continue;
+      }
+      if (row.rowOrdinal !== index) diagnostics.push("row-order-invalid");
+      if (!Array.isArray(row.values) || row.values.length !== 8) {
+        diagnostics.push("row-width-invalid");
+        continue;
+      }
+      if (row.values.some((value) => typeof value !== "string")) {
+        diagnostics.push("row-cell-invalid");
+        continue;
+      }
+      const cells = row.values.map(normalizedCell);
+      if (!validCalendarDate(cells[0]!) || !validCalendarDate(cells[1]!))
+        diagnostics.push("row-date-invalid");
+      if (!validLocalSecond(cells[2]!)) diagnostics.push("row-time-invalid");
+      if (!validAmount(cells[4]!) || !validAmount(cells[5]!))
+        diagnostics.push("row-amount-invalid");
+      const hasOutflow = isNonZeroAmount(cells[4]!);
+      const hasInflow = isNonZeroAmount(cells[5]!);
+      if (hasOutflow && hasInflow) diagnostics.push("row-amount-conflict");
+      if (
+        (row.directionFlag === "outflow" && (!hasOutflow || hasInflow)) ||
+        (row.directionFlag === "inflow" && (!hasInflow || hasOutflow)) ||
+        (row.directionFlag === "unknown" && (hasOutflow || hasInflow))
+      )
+        diagnostics.push("row-direction-conflict");
+      if (!normalizedCell(cells[6]!) || !validAmount(cells[6]!))
+        diagnostics.push("row-balance-invalid");
+    }
+  }
+  if (
+    candidate?.provenance?.source !== "ipost-esoaf-eb100200-inquire" ||
+    candidate?.provenance?.responseBodyRetained !== false ||
+    candidate?.provenance?.semantics !== "unresolved"
+  )
+    diagnostics.push("provenance-invalid");
+
+  if (diagnostics.length > 0)
+    return { status: "rejected", capture: null, diagnostics };
+  VALIDATED_POST_EVIDENCE.add(capture as PostDomesticDepositCaptureEvidence);
+  return {
+    status: "admissible" as const,
+    capture: capture as PostDomesticDepositValidatedEvidence,
+    diagnostics,
+  };
+}
+
+export function isAdmittedPostDomesticDepositCaptureEvidence(
+  value: unknown,
+): value is PostDomesticDepositValidatedEvidence {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    VALIDATED_POST_EVIDENCE.has(value as PostDomesticDepositCaptureEvidence)
+  );
+}
+
+export type PostDomesticDepositFinancialAdmissionInput = {
+  capture: PostDomesticDepositValidatedEvidence;
+  captureId: string;
+  humanAttestation?: PostHumanAttestedV1Manifest;
+};
+
+const POST_DEPOSIT = "Post domestic deposit";
+
+function postFinancialAmount(
+  value: string,
+  allowZero = false,
+): { coefficient: string; scale: number } | null {
+  const normalized = normalizedCell(value).replace(/,/g, "");
+  if (!/^\d+(?:\.\d+)?$/.test(normalized)) return null;
+  const [whole = "", fraction = ""] = normalized.split(".");
+  const coefficient = `${whole}${fraction}`.replace(/^0+(?=\d)/, "") || "0";
+  if (!allowZero && BigInt(coefficient) === 0n) return null;
+  return { coefficient, scale: fraction.length };
+}
+
+function postIsoDate(value: string): string | null {
+  const normalized = normalizedCell(value);
+  return validCalendarDate(normalized) ? normalized.replaceAll("/", "-") : null;
+}
+
+function postFinancialRecord(
+  subjectDigest: string,
+  row: PostDomesticDepositCaptureRow,
+): { record: CanonicalFinancialDepositRecord | null; diagnostics: string[] } {
+  const diagnostics: string[] = [];
+  const cells = row.values.map(normalizedCell);
+  const accountingDate = postIsoDate(cells[0] ?? "");
+  const transactionDate = postIsoDate(cells[1] ?? "");
+  const transactionTime = cells[2] ?? "";
+  if (!accountingDate) diagnostics.push("accounting-date-invalid");
+  if (!transactionDate) diagnostics.push("transaction-date-invalid");
+  if (!validLocalSecond(transactionTime))
+    diagnostics.push("transaction-time-invalid");
+  if (!accountingDate || !transactionDate || !validLocalSecond(transactionTime))
+    return { record: null, diagnostics };
+  const outflow = postFinancialAmount(cells[4] ?? "");
+  const inflow = postFinancialAmount(cells[5] ?? "");
+  if (row.directionFlag === "unknown")
+    diagnostics.push("row-direction-unknown");
+  if (
+    (row.directionFlag === "outflow" && (!outflow || inflow)) ||
+    (row.directionFlag === "inflow" && (!inflow || outflow)) ||
+    (row.directionFlag === "unknown" && (outflow || inflow))
+  )
+    diagnostics.push("row-direction-conflict");
+  const amount = row.directionFlag === "outflow" ? outflow : inflow;
+  const direction =
+    row.directionFlag === "outflow"
+      ? "outflow"
+      : row.directionFlag === "inflow"
+        ? "inflow"
+        : null;
+  const balanceAfter = postFinancialAmount(cells[6] ?? "", true);
+  if (!amount) diagnostics.push("amount-invalid");
+  if (!balanceAfter) diagnostics.push("balance-invalid");
+  if (!amount || !direction || !balanceAfter)
+    return { record: null, diagnostics };
+  const epochMilliseconds = Date.parse(
+    `${transactionDate}T${transactionTime}+08:00`,
+  );
+  if (!Number.isSafeInteger(epochMilliseconds)) {
+    diagnostics.push("effective-time-invalid");
+    return { record: null, diagnostics };
+  }
+  const description = cells[3] ?? "";
+  const note = cells[7] ?? "";
+  const displayDescription = combineDomesticDepositDescription(description, note);
+  const coreKey = canonicalDigest(
+    "post-observed-composite-fence-v1",
+    subjectDigest,
+    accountingDate,
+    transactionDate,
+    transactionTime,
+    direction,
+    amount.coefficient,
+    String(amount.scale),
+    balanceAfter.coefficient,
+    String(balanceAfter.scale),
+  );
+  const occurrenceKey = canonicalDigest(
+    "post-observed-composite-occurrence-v1",
+    coreKey,
+    description,
+    note,
+  );
+  return {
+    record: {
+      occurrenceKey,
+      collisionKey: coreKey,
+      providerKey: coreKey,
+      contentHash: canonicalDigest("post-observed-content-v1", ...cells),
+      sequenceLexeme: String(row.rowOrdinal),
+      compactJson: JSON.stringify({
+        evidenceVersion: POST_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+        subjectDigest,
+        accountingDate,
+        transactionDate,
+        transactionTime,
+        direction,
+        amount,
+        balanceAfter,
+        descriptionDigest: canonicalDigest("post-description-v1", description),
+        noteDigest: canonicalDigest("post-note-v1", note),
+        providerGuaranteed: false,
+      }),
+      amount,
+      balanceAfter,
+      currency: POST_DOMESTIC_DEPOSIT_FINANCIAL_CURRENCY,
+      description: displayDescription,
+      direction,
+      sourceTime: {
+        localDate: transactionDate,
+        localTime: transactionTime,
+        timeZone: "Asia/Taipei",
+        epochMilliseconds,
+      },
+      effectiveOn: accountingDate,
+      transactionDateTimeLocal: `${transactionDate}T${transactionTime}`,
+    },
+    diagnostics,
+  };
+}
+
+/** Admit the capture as financial data. Post has no source-only capture. */
+export function admitPostDomesticDepositFinancialCapture(
+  input: PostDomesticDepositFinancialAdmissionInput,
+): Extract<DepositVerdict, { capture: unknown }> {
+  const diagnostics: string[] = [];
+  if (!input || typeof input !== "object")
+    throw new DepositAdmissionRefused(POST_DEPOSIT, ["capture-missing"]);
+  if (!isAdmittedPostDomesticDepositCaptureEvidence(input.capture))
+    diagnostics.push("runtime-evidence-brand-missing");
+  if (!input.captureId?.trim()) diagnostics.push("scope-invalid");
+  const manifest = input.humanAttestation;
+  if (!manifest) diagnostics.push("human-attestation-missing");
+  else if (!isPostHumanAttestedV1Manifest(manifest))
+    diagnostics.push("human-attestation-mismatch");
+  if (!isAdmittedPostDomesticDepositCaptureEvidence(input.capture))
+    throw new DepositAdmissionRefused(POST_DEPOSIT, [...new Set(diagnostics)]);
+  if (
+    input.capture.response.httpStatus !== 200 ||
+    input.capture.response.terminal !== true ||
+    input.capture.response.itemShape === "absent" ||
+    input.capture.response.rows.length === 0
+  )
+    diagnostics.push("terminal-completeness-unproven");
+  const subjectDigest = canonicalDigest(
+    "post-source-subject-v1",
+    normalizedCell(input.capture.account.value),
+  );
+  const sourceConnectionKey = canonicalDigest(
+    "post-source-connection-v1",
+    "personal-session-visible-account-scope",
+  );
+  const records: CanonicalFinancialDepositRecord[] = [];
+  const rangeStart = input.capture.queryRange.startDate.replaceAll("/", "-");
+  const rangeEnd = input.capture.queryRange.endDate.replaceAll("/", "-");
+  // iPost also returns rows posted the day before the requested start.
+  // That day is not proven complete, so its rows stay out of this range.
+  const providerExtraDay = new Date(Date.parse(`${rangeStart}T00:00:00Z`) - 86_400_000)
+    .toISOString()
+    .slice(0, 10);
+  let rangeRowCount = 0;
+  for (const row of input.capture.response.rows) {
+    const transactionDate = postIsoDate(row.values[1] ?? "");
+    if (transactionDate === providerExtraDay) continue;
+    rangeRowCount += 1;
+    if (
+      transactionDate &&
+      (transactionDate < rangeStart || transactionDate > rangeEnd)
+    )
+      diagnostics.push("row-outside-query-range");
+    const result = postFinancialRecord(subjectDigest, row);
+    diagnostics.push(...result.diagnostics);
+    if (!result.record) continue;
+    records.push(result.record);
+  }
+  if (rangeRowCount === 0) diagnostics.push("terminal-completeness-unproven");
+  const uniqueDiagnostics = [...new Set(diagnostics)];
+  if (uniqueDiagnostics.length > 0)
+    throw new DepositAdmissionRefused(POST_DEPOSIT, uniqueDiagnostics);
+  const contractFingerprint = canonicalDigest(
+    "post-contract-v1",
+    POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+    POST_HUMAN_ATTESTED_V1_MANIFEST.provenance.attestationContractFingerprint,
+  );
+  const preflightFingerprint = canonicalDigest(
+    "post-preflight-v1",
+    subjectDigest,
+    rangeStart,
+    rangeEnd,
+  );
+  const occurrenceGroups = assignCanonicalFinancialDepositOccurrenceGroups({
+    rows: records.map((record) => ({
+      record,
+      partitionDate: record.sourceTime.localDate,
+    })),
+    scopeKey: canonicalDigest(
+      "post-domestic-deposit-occurrence-scope-v1",
+      subjectDigest,
+      POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      POST_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+    ),
+    startDate: rangeStart,
+    endDate: rangeEnd,
+    contractVersion: POST_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+    complete:
+      input.capture.response.httpStatus === 200 &&
+      input.capture.response.terminal === true &&
+      input.capture.response.itemShape !== "absent",
+  });
+  const capture = admitCanonicalFinancialDepositCapture({
+    captureId: input.captureId.trim(),
+    authorityRoute: POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+    contractVersion: POST_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+    identity: {
+      integrationNamespace: "post",
+      sourceConnectionKey,
+      identityEpochKey: postHumanAttestedIdentityEpochKey(
+        manifest ?? POST_HUMAN_ATTESTED_V1_MANIFEST,
+      ),
+      stream: "domestic-deposit",
+      recordKind: "post-domestic-deposit",
+      subjectDigest,
+      accountNo: input.capture.account.value,
+      ...(input.capture.account.accountNumber
+        ? { accountNumber: input.capture.account.accountNumber }
+        : {}),
+      accountType: "depository",
+      currency: POST_DOMESTIC_DEPOSIT_FINANCIAL_CURRENCY,
+    },
+    observedAt: input.capture.observedAt,
+    scope: {
+      startDate: rangeStart,
+      endDate: rangeEnd,
+      scopeKind: "bounded-range",
+      completeness: "complete-range",
+      completenessBasis: POST_DOMESTIC_DEPOSIT_FINANCIAL_COMPLETENESS_BASIS,
+      completenessRuleVersion: POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      absenceAuthority: null,
+      contractFingerprint,
+      preflightFingerprint,
+      pageCount: 1,
+      withdrawalPolicy: "never-infer",
+    },
+    semantics: {
+      postingStatus: "posted",
+      postingOrigin: "human-attested",
+      postingBasis: "statement-posted-history",
+      postingRuleVersion: POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      economicStatus: "normal",
+      administrativeState: "active",
+      semanticRuleVersion: POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      effectiveTimeBasis: "accounting",
+      effectiveTimeRuleVersion: POST_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      timeZone: "Asia/Taipei",
+      timePrecision: "second",
+      timeOrigin: "source_reported",
+      requireBalance: true,
+      providerGuaranteed: false,
+      occurrenceProviderGuaranteed: false,
+    },
+    pages: [
+      {
+        pageOrdinal: 0,
+        responseCode: "200",
+        terminal: true,
+        rowCount: records.length,
+        responseDigest: canonicalDigest(
+          "post-response-v1",
+          ...input.capture.response.rows.flatMap((row) =>
+            row.values.map(normalizedCell),
+          ),
+        ),
+        proofKind: POST_DOMESTIC_DEPOSIT_FINANCIAL_COMPLETENESS_BASIS,
+        contractFingerprint,
+        preflightFingerprint,
+        metadataJson: JSON.stringify({
+          itemShape: input.capture.response.itemShape,
+          rowCount: records.length,
+          providerGuaranteed: false,
+          absenceAuthority: null,
+        }),
+      },
+    ],
+    records: occurrenceGroups.records,
+    occurrenceGroupCoverage: occurrenceGroups.coverage,
+  });
+  return { capture };
+}
+
+export function isPostSha256Token(value: string): boolean {
+  return SHA256_TOKEN.test(value);
+}

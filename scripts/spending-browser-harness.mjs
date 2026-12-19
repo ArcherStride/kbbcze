@@ -1,0 +1,311 @@
+import net from "node:net";
+import { createServer } from "vite";
+
+const HOST = "127.0.0.1";
+const MAX_PORT_ATTEMPTS = 8;
+const NO_PROVENANCE = { preview: false, manual: false };
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once("error", reject);
+    probe.listen(0, HOST, () => {
+      const address = probe.address();
+      if (!address || typeof address === "string") {
+        probe.close();
+        reject(new Error("Unable to allocate a local browser harness port."));
+        return;
+      }
+      probe.close((error) => error ? reject(error) : resolve(address.port));
+    });
+  });
+}
+
+function isAddressInUse(error) {
+  return error?.code === "EADDRINUSE" || /address already in use|port .* in use/iu.test(String(error?.message ?? error));
+}
+
+/** Start a strict Vite server on an OS-selected port, with collision retry. */
+export async function createSpendingViteServer() {
+  let lastError;
+  for (let attempt = 0; attempt < MAX_PORT_ATTEMPTS; attempt += 1) {
+    const port = await freePort();
+    let server;
+    try {
+      server = await createServer({
+        server: { host: HOST, port, strictPort: true },
+      });
+      await server.listen();
+      await server.watcher.close();
+      return server;
+    } catch (error) {
+      lastError = error;
+      await server?.close().catch(() => {});
+      if (!isAddressInUse(error)) throw error;
+    }
+  }
+  throw lastError ?? new Error("Unable to start an isolated browser harness server.");
+}
+
+const settings = {
+  systemTimezone: "Asia/Taipei",
+  exchangeRateUpdateTime: "06:00",
+};
+
+const emptyOverview = {
+  availability: "empty",
+  coverage: "complete",
+  historyAvailability: "unavailable",
+  sourceGaps: [],
+  importedAt: null,
+  summary: { net: { display: "native", amounts: [], provenance: NO_PROVENANCE, incomplete: false }, assets: { amounts: [], provenance: NO_PROVENANCE }, liabilities: { amounts: [], provenance: NO_PROVENANCE } },
+  dailyHistory: [],
+  dailyHistoryByAccount: {},
+  accounts: [],
+  holdingPrices: [],
+  exchangeRates: [],
+};
+
+const emptyAssets = {
+  availability: "empty",
+  coverage: "complete",
+  sourceGaps: [],
+  importedAt: null,
+  accounts: [],
+  coveredAccounts: [],
+  positionsByAccount: {},
+  transactionsByAccount: {},
+  dailyHistoryByAccount: {},
+  dailyHistory: [],
+  exchangeRates: [],
+};
+
+const emptyLiabilities = {
+  ...emptyAssets,
+  marginAccounts: [],
+};
+
+const emptyAutomation = {
+  automation: {
+    businessDate: "2026-01-01",
+    active: false,
+    activeTaskCount: 0,
+    parallelRunnableTaskIds: [],
+    credentials: {},
+    externalPrerequisiteNotices: [],
+    tasks: [],
+  },
+  credentialGroups: [],
+};
+
+const currentDataVersion = {
+  version: 0,
+  stale: false,
+  changedAt: null,
+};
+
+/**
+ * Build the renderer-facing API used by spending browser checks.  Keeping the
+ * full bridge shape here prevents unrelated shell startup reads from becoming
+ * console errors while the test focuses on the Spending view.
+ */
+export function createSpendingDesktopApi(model) {
+  let version = { ...currentDataVersion };
+  const spendingPage = model;
+  const blockValue = async () => spendingPage;
+  const noOp = async () => ({ ok: true });
+  return {
+    dataViews: {
+      enabled: async () => true,
+      subscribe: async (view, _params, onValue) => {
+        const pages = {
+          "financial.overview.current": emptyOverview,
+          "financial.assets.current": emptyAssets,
+          "financial.liabilities.current": emptyLiabilities,
+          "financial.spending.current": spendingPage,
+        };
+        queueMicrotask(() => onValue(pages[view]));
+        return () => {};
+      },
+    },
+    display: { setScale: () => {} },
+    appUpdates: {
+      view: async () => ({ currentVersion: "0.10.0", state: { status: "unsupported", reason: "development-build" } }),
+      onChanged: () => () => {},
+    },
+    settings: {
+      load: async () => settings,
+      save: async (value) => value,
+      shouldAskUsageStatistics: async () => false,
+    },
+    spending: {
+      loadRecordPage: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, month: input.month ?? null, day: input.day ?? null, categoryCodes: null, query: null, basis: input.basis ?? null, records: [], nextCursor: null }),
+      loadCandidatePage: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, month: input.month ?? null, items: [], totalCandidateCount: 0, strongCandidateCount: 0, nextOffset: null }),
+      cancelCandidatePage: async () => true,
+      rankPairingCandidates: async (input) => ({
+        dataVersion: input.dataVersion,
+        candidates: [],
+        totalCandidateCount: 0,
+        nextOffset: null,
+      }),
+      prewarmPairingCandidates: async (input) => ({ dataVersion: input.dataVersion, reused: false }),
+      loadPendingOverview: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, pendingCount: 0, strongCount: 0, affectedByCurrency: [], strongPairs: [] }),
+      loadMonthInsight: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, month: input.month, largestByCurrency: [] }),
+      loadMerchantStats: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, purchaseId: input.purchaseId, month: "", merchant: null, merchantLabel: null, count: 0, totalsByCurrency: [] }),
+      loadMergeLog: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, entries: [], nextCursor: null }),
+      updateItemCategory: noOp,
+      updateTransactionOverride: noOp,
+    },
+    automation: {
+      load: async () => emptyAutomation,
+      loadBlock: blockValue,
+      saveCredentials: async () => ({ saved: true }),
+      selectCertificateFile: async () => ({ cancelled: true }),
+      openSetupGuideLink: async () => ({ ok: true }),
+      run: async () => ({ started: "fixture" }),
+      runMany: async () => ({ started: ["fixture"] }),
+      cancel: async () => ({ cancelled: "fixture" }),
+      runHistory: async () => [],
+      openExternalPrerequisite: async () => ({ ok: true }),
+      forceQuit: async () => ({ ok: true, closed: true }),
+      runtimeSnapshot: async () => ({ sessionId: "fixture", revision: 0, tasks: [] }),
+      onRuntimeChanged: () => () => {},
+      takeNotificationTarget: async () => null,
+      onNotificationTargetRequested: () => () => {},
+    },
+    data: {
+      getVersion: async () => version,
+      acknowledgeVersion: async (requestedVersion) => {
+        if (requestedVersion === version.version) version = { ...version, stale: false };
+        return version;
+      },
+      onInvalidated: () => () => {},
+    },
+  };
+}
+
+/** Serialize the same complete bridge for Playwright's isolated page world. */
+export function spendingDesktopApiInitScript(model) {
+  return `(${installSpendingDesktopApi.toString()})(${JSON.stringify(model)})`;
+}
+
+function installSpendingDesktopApi(model) {
+  const fixtureSettings = {
+    systemTimezone: "Asia/Taipei",
+    exchangeRateUpdateTime: "06:00",
+  };
+  const fixtureOverview = {
+    availability: "empty",
+    coverage: "complete",
+    historyAvailability: "unavailable",
+    sourceGaps: [],
+    importedAt: null,
+    summary: { net: { display: "native", amounts: [], provenance: { preview: false, manual: false }, incomplete: false }, assets: { amounts: [], provenance: { preview: false, manual: false } }, liabilities: { amounts: [], provenance: { preview: false, manual: false } } },
+    dailyHistory: [],
+    dailyHistoryByAccount: {},
+    accounts: [],
+    holdingPrices: [],
+    exchangeRates: [],
+  };
+  const fixtureAssets = {
+    availability: "empty",
+    coverage: "complete",
+    sourceGaps: [],
+    importedAt: null,
+    accounts: [],
+    coveredAccounts: [],
+    positionsByAccount: {},
+    transactionsByAccount: {},
+    dailyHistoryByAccount: {},
+    dailyHistory: [],
+    exchangeRates: [],
+  };
+  const fixtureLiabilities = { ...fixtureAssets, marginAccounts: [] };
+  const fixtureAutomation = {
+    automation: {
+      businessDate: "2026-01-01",
+      active: false,
+      activeTaskCount: 0,
+      parallelRunnableTaskIds: [],
+      credentials: {},
+      externalPrerequisiteNotices: [],
+      tasks: [],
+    },
+    credentialGroups: [],
+  };
+  let version = { version: 0, stale: false, changedAt: null };
+  const spendingPage = model;
+  const blockValue = async () => spendingPage;
+  const noOp = async () => ({ ok: true });
+  window.__spendingLiveSubscribeCount = 0;
+  localStorage.setItem("octopusbeak-welcome-v1", JSON.stringify({
+    version: 1,
+    status: "bypassed",
+    currentSlide: 1,
+    bankAutomationChoice: null,
+  }));
+  window.octopusBeak = {
+    dataViews: {
+      enabled: async () => true,
+      subscribe: async (view, _params, onValue) => {
+        const pages = {
+          "financial.overview.current": fixtureOverview,
+          "financial.assets.current": fixtureAssets,
+          "financial.liabilities.current": fixtureLiabilities,
+          "financial.spending.current": spendingPage,
+        };
+        window.__spendingLiveSubscribeCount += 1;
+        queueMicrotask(() => onValue(pages[view]));
+        return () => {};
+      },
+    },
+    display: { setScale: () => {} },
+    appUpdates: {
+      view: async () => ({ currentVersion: "0.10.0", state: { status: "unsupported", reason: "development-build" } }),
+      onChanged: () => () => {},
+    },
+    settings: {
+      load: async () => fixtureSettings,
+      save: async (value) => value,
+      shouldAskUsageStatistics: async () => false,
+    },
+    spending: {
+      loadRecordPage: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, month: input.month ?? null, day: input.day ?? null, categoryCodes: null, query: null, basis: input.basis ?? null, records: [], nextCursor: null }),
+      loadCandidatePage: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, month: input.month ?? null, items: [], totalCandidateCount: 0, strongCandidateCount: 0, nextOffset: null }),
+      cancelCandidatePage: async () => true,
+      rankPairingCandidates: async (input) => ({ dataVersion: input.dataVersion, candidates: [], totalCandidateCount: 0, nextOffset: null }),
+      prewarmPairingCandidates: async (input) => ({ dataVersion: input.dataVersion, reused: false }),
+      loadPendingOverview: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, pendingCount: 0, strongCount: 0, affectedByCurrency: [], strongPairs: [] }),
+      loadMonthInsight: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, month: input.month, largestByCurrency: [] }),
+      loadMerchantStats: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, purchaseId: input.purchaseId, month: "", merchant: null, merchantLabel: null, count: 0, totalsByCurrency: [] }),
+      loadMergeLog: async (input) => ({ schemaVersion: 1, knowledgeAt: input.knowledgeAt, entries: [], nextCursor: null }),
+      updateItemCategory: noOp,
+      updateTransactionOverride: noOp,
+    },
+    automation: {
+      load: async () => fixtureAutomation,
+      loadBlock: blockValue,
+      saveCredentials: async () => ({ saved: true }),
+      selectCertificateFile: async () => ({ cancelled: true }),
+      openSetupGuideLink: async () => ({ ok: true }),
+      run: async () => ({ started: "fixture" }),
+      runMany: async () => ({ started: ["fixture"] }),
+      cancel: async () => ({ cancelled: "fixture" }),
+      runHistory: async () => [],
+      openExternalPrerequisite: async () => ({ ok: true }),
+      forceQuit: async () => ({ ok: true, closed: true }),
+      runtimeSnapshot: async () => ({ sessionId: "fixture", revision: 0, tasks: [] }),
+      onRuntimeChanged: () => () => {},
+      takeNotificationTarget: async () => null,
+      onNotificationTargetRequested: () => () => {},
+    },
+    data: {
+      getVersion: async () => version,
+      acknowledgeVersion: async (requestedVersion) => {
+        if (requestedVersion === version.version) version = { ...version, stale: false };
+        return version;
+      },
+      onInvalidated: () => () => {},
+    },
+  };
+}

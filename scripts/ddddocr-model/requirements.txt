@@ -1,0 +1,5 @@
+# 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+ddddocr==1.6.1
+numpy==2.5.5
+onnx==1.23.2
+protobuf==7.36.2

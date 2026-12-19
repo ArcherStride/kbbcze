@@ -1,0 +1,1996 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import { createHash } from "node:crypto";
+import type { Locator, Page } from "playwright";
+import { z } from "zod";
+import type { WorkflowAccountIdentityPort, WorkflowContext } from "../lib/automation/workflow-executor.ts";
+import type { AccountIdentityContinuity } from "../ledger/pglite/account-identity-continuity.ts";
+import { PGLITE_CANONICAL_LOAN_RELATIONS_RESOLVE_COMMAND } from "../ledger/pglite/workflow-client.ts";
+import { selectOptionWithoutPointer } from "./browser-interaction.ts";
+import type { BrowserScope } from "./frame-scope.ts";
+import {
+  FUBON_EBANK_HOST,
+  fubonEbankSite,
+  type FubonEbankSite,
+  type FubonPostbackReply,
+  type FubonRoute,
+} from "./fubon-ebank-site.ts";
+import type { ProviderResponseDeclaration } from "./provider-response.ts";
+import type { ProviderResponseReader } from "./provider-response-reader.ts";
+import {
+  admitFubonDomesticDepositCaptureEvidence,
+  admitFubonDomesticDepositSourceOnlyEvidence,
+  admitFubonDomesticDepositFinancialCapture,
+  continueFubonDomesticDepositAccountIdentity,
+  createFubonDomesticDepositSourceEvidence,
+  deriveFubonDomesticDepositAccountIdentity,
+  FUBON_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+  FUBON_DOMESTIC_DEPOSIT_FINANCIAL_CURRENCY,
+  FUBON_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+  FUBON_DOMESTIC_DEPOSIT_COMPLETENESS_BASIS,
+  FUBON_DOMESTIC_DEPOSIT_ABSENCE_AUTHORITY,
+  FUBON_DOMESTIC_DEPOSIT_OCCURRENCE_RULE_VERSION,
+  FUBON_DOMESTIC_DEPOSIT_POSTING_BASIS,
+  FUBON_DOMESTIC_DEPOSIT_POSTING_ORIGIN,
+  FUBON_DOMESTIC_DEPOSIT_EFFECTIVE_TIME_BASIS,
+  FUBON_DOMESTIC_DEPOSIT_TIME_ZONE,
+  FUBON_DOMESTIC_DEPOSIT_PROVIDER_ROUTE_PATH,
+  FUBON_DOMESTIC_DEPOSIT_PROVIDER_ROUTE_CONTRACT,
+  FUBON_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION,
+  FUBON_HUMAN_ATTESTED_V1_MANIFEST,
+  isSourceOnlyFubonDomesticDepositCaptureEvidence,
+  deriveFubonCompositeAccountNumberEvidence,
+  fubonDepositLatestStatementRow,
+  fubonDepositRouteCurrency,
+  isUsdCodedCompositeOfOwnLabel,
+  type FubonDepositAccountOptionEvidence,
+  type FubonDepositBalanceReconciliation,
+  type FubonDepositPaginationAmbiguityReason,
+  type FubonDepositStatementEvidence,
+  type FubonDepositStatementPageEvidence,
+  type FubonDepositStatementRowEvidence,
+  type FubonDomesticDepositAccountIdentity,
+  type FubonDomesticDepositValidatedEvidence,
+  type FubonDomesticDepositAccountNumberEvidence,
+  buildFubonLoanPaymentAccountEvidence,
+} from "../ledger/canonical/fubon-domestic-deposit-admission.ts";
+import { requireSourceConnectionIdentity } from "../ledger/canonical/source-connection-identity.ts";
+import {
+  StatementComponentAbsentError,
+  type ProductCollectionHandle,
+  type ProductCollectionSummary,
+} from "../lib/automation/product-collection.ts";
+import type { CollectionPeriod } from "../lib/automation/collection-period.ts";
+import {
+  fubonCurrentBalanceSnapshot,
+  readFubonCurrentDepositBalanceTable,
+  type ExistingFubonFinancialCapture,
+  type FubonCurrentDepositBalanceRow,
+  type FubonCurrentDepositTable,
+} from "./fubon-current-deposit-balances.ts";
+import { readCurrentStateSnapshot } from "./current-state-snapshot-capture.ts";
+import { admitDeposit, stageCanonicalDeposits, type DepositAdmission } from "./canonical-deposit-staging.ts";
+import { collapseSourceWhitespace } from "../lib/automation/source-text.ts";
+import { taipeiInstant } from "../lib/time/timezone.ts";
+
+const depositAccountSelectSelector = 'select[id="form1:comboAccount"]';
+const depositFastFunctionSelector = "a.input_sel.fastFunctionLinks";
+const depositSubmitSelector = 'a[id="form1:doValidateAndSubmit"]';
+/**
+ * The deposit query's reply, to both the in-page postback and the visible
+ * form. The URL is the form's own action, so its query is the page's.
+ */
+export const FUBON_DEPOSIT_STATEMENT_RESPONSE: ProviderResponseDeclaration<"optional"> = {
+  label: "Fubon deposit statement",
+  host: FUBON_EBANK_HOST,
+  endpoints: [{
+    path: "/B2C/cdsqu/cdsqu001/CDSQU001_Home.faces",
+    method: "POST",
+    search: /^(?:\?.*)?$/su,
+    charset: { decode: "utf-8" },
+  }],
+  cacheControl: [],
+  providerDate: "optional",
+};
+/**
+ * How long the date-range radio's handler gets before the query. No captured
+ * page shows what the handler changes, so there is no condition to wait for.
+ */
+const DATE_RANGE_HANDLER_PAUSE_MS = 500;
+export const FUBON_DOMESTIC_DEPOSIT_EVIDENCE_VERSION =
+  "capture-evidence-v2" as const;
+
+/** The bank's 我的存款 page, which lists each deposit account with its task controls. */
+const MY_DEPOSITS_ROUTE: FubonRoute = {
+  description: "my deposits page",
+  link: (scope) => scope.locator("a").filter({ hasText: "我的存款" }),
+  ready: async (scope) =>
+    (await scope.locator(depositFastFunctionSelector).count().catch(() => 0)) > 0,
+};
+
+export const fubonStatementsInputSchema = z.object({
+  downloadFormat: z.enum(["TXT", "EXCEL", "PDF"]).default("EXCEL"),
+});
+
+export type FubonStatementsInput = z.infer<typeof fubonStatementsInputSchema>;
+export type FubonParsedDepositStatement = {
+  account: string;
+  accountId: string;
+  queryPeriod: string;
+  branchName: string;
+  rows: string[][];
+  pages: Array<
+    FubonDepositStatementPageEvidence & {
+      responseMetadata?: FubonDepositResponseMetadata;
+      bodyLength?: number;
+      bodySha256?: `sha256:${string}`;
+    }
+  >;
+  accountOption: FubonDepositAccountOptionEvidence;
+};
+
+export type FubonDepositProductInput = FubonStatementsInput & Readonly<{
+  /** Stable login-derived Source Connection identity shared with loan runs. */
+  sourceConnectionKey: string;
+  /** Raw, non-secret stable login scope used by the canonical adapter. */
+  sourceConnectionScope: string;
+}>;
+
+export type FubonDepositProductContext = WorkflowContext & Readonly<{
+  accountIdentity: WorkflowAccountIdentityPort;
+}>;
+
+export type FubonDepositSourceSnapshot = Readonly<{
+  accounts: readonly Readonly<{
+    account: FubonDepositAccountOption;
+    statements: readonly FubonParsedDepositStatement[];
+  }>[];
+}>;
+
+/** Open the 我的存款 current-state table; the snapshot module decodes and parses it. */
+export type FubonCurrentDepositBalanceRead = () => Promise<FubonCurrentDepositTable>;
+
+type FubonStatementExclusion = Readonly<{
+  reason: "account-currency-unproven" | "account-identity-ambiguous";
+}>;
+
+export type ParsedDepositStatementPage = {
+  account: string;
+  accountId: string;
+  branchName: string;
+  queryPeriod: string;
+  rows: string[][];
+  nextPage: string | null;
+  pageFieldName: string | null;
+  paginationEvidence?: "next-page" | "terminal-no-next";
+  /** No traversable next page was parsed, but provider pagination controls were ambiguous. */
+  paginationAmbiguous?: true;
+  paginationAmbiguityReason?: FubonDepositPaginationAmbiguityReason;
+  pageOrdinal: number;
+  responseSequence: number;
+  terminal: boolean;
+  startDate: string;
+  endDate: string;
+  selectedAccountValue: string;
+  selectedAccountLabel: string;
+  evidenceRows: FubonDepositStatementRowEvidence[];
+  responseMetadata: FubonDepositResponseMetadata;
+  bodyLength: number;
+  bodySha256: `sha256:${string}`;
+  providerPageSize?: number;
+  providerTotalCount?: number;
+};
+
+type FubonDepositResponseMetadata = {
+  fieldNames: string[];
+  fields: Array<{ name: string; type: string }>;
+  candidateProviderKeyNames: string[];
+  candidateProviderKeyDigests: `sha256:${string}`[];
+  statusFieldNames: string[];
+  correctionFieldNames: string[];
+  transactionTimeFieldNames: string[];
+  accountScopeFieldNames: string[];
+  pagination: Array<{ name: string; value: number | null }>;
+};
+
+export type FubonDepositAccountOption = {
+  label: string;
+  value: string;
+};
+
+function escapedRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The Fubon domestic selector's option value is an account number only when
+ * the unmasked value is also rendered as the account label. Preserve leading
+ * zeroes and reject masked values or selector tokens that lack that evidence.
+ */
+export function deriveFubonDomesticDepositAccountNumberEvidence(
+  account: Pick<FubonDepositAccountOption, "value" | "label">,
+): FubonDomesticDepositAccountNumberEvidence | null {
+  const value = collapseSourceWhitespace(account.value);
+  const label = collapseSourceWhitespace(account.label);
+  if (!label) return null;
+  const composite = deriveFubonCompositeAccountNumberEvidence({ value, label });
+  if (composite) return composite;
+  if (!/^\d{6,24}$/.test(value)) return null;
+  const exactValue = new RegExp(`(?:^|\\D)${escapedRegExp(value)}(?=\\D|$)`);
+  if (!exactValue.test(label)) return null;
+  return {
+    value,
+    kind: "depository-account",
+    evidenceVersion: FUBON_DOMESTIC_DEPOSIT_ACCOUNT_NUMBER_EVIDENCE_VERSION,
+    sourceField: "form1:comboAccount option.value",
+  };
+}
+
+function digestEvidenceValue(value: string): `sha256:${string}` {
+  return `sha256:${createHash("sha256").update(value).digest("base64url")}`;
+}
+
+function digestTelemetryValue(value: string): `sha256:${string}` {
+  return digestEvidenceValue(value);
+}
+
+/**
+ * Keep a compatibility fallback for standalone legacy callers that do not
+ * provide a login identity. Normal workflow runs pass the stable key and
+ * scope through the canonical admission input below.
+ */
+function safeTelemetryFieldName(value: string): string | null {
+  const name = collapseSourceWhitespace(value);
+  if (!name || name.length > 96 || !/^[A-Za-z0-9_:.#-]+$/.test(name)) {
+    return null;
+  }
+  return name;
+}
+
+function numericCounter(value: string | undefined): number | null {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0 || number > 10_000) return null;
+  return number;
+}
+
+function isFubonProviderTotalCountFieldName(name: string): boolean {
+  return /^(?:resultGrid:)?(?:totalCount|recordCount)$/iu.test(name.trim());
+}
+
+/**
+ * Extracts only structural metadata from a response body. Values are never
+ * returned; candidate values are reduced to one-way digests immediately.
+ * This is deliberately a pure seam so adversarial privacy fixtures can prove
+ * that account numbers, descriptions, amounts, and notes do not escape.
+ */
+export function inspectFubonDepositResponseMetadata(
+  html: string,
+): FubonDepositResponseMetadata {
+  const fields = new Map<string, { name: string; type: string }>();
+  const candidateDigests = new Set<`sha256:${string}`>();
+  const candidateNames = new Set<string>();
+  const statusNames = new Set<string>();
+  const correctionNames = new Set<string>();
+  const transactionTimeNames = new Set<string>();
+  const accountScopeNames = new Set<string>();
+  const pagination = new Map<string, number | null>();
+  const candidatePattern =
+    /(?:txn|trans|transaction|trace|serial|sequence|seq|reference|ref|occurrence|unique|流水|序號|交易編號|識別)/i;
+  const statusPattern = /(?:status|state|posted|入帳|狀態|處理)/i;
+  const correctionPattern = /(?:cancel|reverse|adjust|correct|沖正|更正|撤銷)/i;
+  const timePattern =
+    /(?:date|time|effective|posted|帳務日期|交易時間|入帳日期)/i;
+  const accountPattern = /(?:account|acct|comboAccount|帳戶|賬戶)/i;
+  const pagePattern = /(?:page|currentPage|pageSize|total|record|筆數)/i;
+
+  const inputPattern = /<(input|select|textarea)\b([^>]*)>/gi;
+  for (const match of html.matchAll(inputPattern)) {
+    const attributes = match[2] ?? "";
+    const name =
+      attributes.match(/\bname\s*=\s*["']([^"']*)["']/i)?.[1] ??
+      attributes.match(/\bid\s*=\s*["']([^"']*)["']/i)?.[1] ??
+      "";
+    const safeName = safeTelemetryFieldName(name);
+    if (!safeName) continue;
+    const type =
+      attributes.match(/\btype\s*=\s*["']([^"']*)["']/i)?.[1] ??
+      (match[1] === "select"
+        ? "select"
+        : match[1] === "textarea"
+          ? "textarea"
+          : "text");
+    fields.set(safeName, {
+      name: safeName,
+      type: collapseSourceWhitespace(type).toLowerCase(),
+    });
+
+    const value = attributes.match(/\bvalue\s*=\s*["']([^"']*)["']/i)?.[1];
+    if (candidatePattern.test(safeName)) {
+      candidateNames.add(safeName);
+      if (value) candidateDigests.add(digestTelemetryValue(value));
+    }
+    if (statusPattern.test(safeName)) statusNames.add(safeName);
+    if (correctionPattern.test(safeName)) correctionNames.add(safeName);
+    if (timePattern.test(safeName)) transactionTimeNames.add(safeName);
+    if (accountPattern.test(safeName)) accountScopeNames.add(safeName);
+    if (pagePattern.test(safeName)) {
+      pagination.set(safeName, numericCounter(value));
+    }
+  }
+
+  for (const header of depositHeaders) {
+    if (header === "帳務日期") transactionTimeNames.add(header);
+    if (header === "交易時間") transactionTimeNames.add(header);
+    if (header === "支出金額" || header === "存入金額") statusNames.add(header);
+  }
+  if (/無(?:符合|相關)?資料|查無資料|沒有資料|no\s+data/i.test(html)) {
+    statusNames.add("provider-no-data-message");
+  }
+
+  const paginationPatterns = [
+    /dataGridCurrentPage\s*[=:]\s*["']?(\d+)/gi,
+    /currentPage\s*[=:]\s*["']?(\d+)/gi,
+    /pageSize\s*[=:]\s*["']?(\d+)/gi,
+    /(?:resultGrid:)?(?:totalCount|recordCount)\s*[=:]\s*["']?(\d+)/gi,
+  ];
+  for (const pattern of paginationPatterns) {
+    for (const match of html.matchAll(pattern)) {
+      const rawName = pattern.source.includes("dataGridCurrentPage")
+        ? "dataGridCurrentPage"
+        : pattern.source.includes("pageSize")
+          ? "pageSize"
+          : pattern.source.includes("total")
+            ? "totalCount"
+            : "currentPage";
+      pagination.set(rawName, numericCounter(match[1]));
+    }
+  }
+
+  return {
+    fieldNames: [...fields.keys()].sort(),
+    fields: [...fields.values()].sort((left, right) =>
+      left.name.localeCompare(right.name),
+    ),
+    candidateProviderKeyNames: [...candidateNames].sort(),
+    candidateProviderKeyDigests: [...candidateDigests].sort(),
+    statusFieldNames: [...statusNames].sort(),
+    correctionFieldNames: [...correctionNames].sort(),
+    transactionTimeFieldNames: [...transactionTimeNames].sort(),
+    accountScopeFieldNames: [...accountScopeNames].sort(),
+    pagination: [...pagination.entries()]
+      .map(([name, value]) => ({ name, value }))
+      .sort((left, right) => left.name.localeCompare(right.name)),
+  };
+}
+
+export function buildFubonDepositStatementEvidence(
+  statements: readonly FubonParsedDepositStatement[],
+  observedAt: string,
+  balanceReconciliation?: FubonDepositBalanceReconciliation,
+): FubonDepositStatementEvidence[] {
+  return statements.map((statement) => ({
+    evidenceVersion: FUBON_DOMESTIC_DEPOSIT_EVIDENCE_VERSION,
+    source: "fubon",
+    observedAt,
+    account: { ...statement.accountOption },
+    queryRange: {
+      startDate: statement.pages[0]?.queryRange.startDate ?? "",
+      endDate: statement.pages[0]?.queryRange.endDate ?? "",
+    },
+    pages: statement.pages.map((page) => ({
+      pageOrdinal: page.pageOrdinal,
+      responseSequence: page.responseSequence,
+      terminal: page.terminal,
+      nextPage: page.nextPage,
+      pageFieldName: page.pageFieldName,
+      ...(page.paginationEvidence !== undefined
+        ? { paginationEvidence: page.paginationEvidence }
+        : {}),
+      ...(page.paginationAmbiguous === true
+        ? { paginationAmbiguous: true as const }
+        : {}),
+      ...(page.paginationAmbiguityReason !== undefined
+        ? { paginationAmbiguityReason: page.paginationAmbiguityReason }
+        : {}),
+      queryRange: { ...page.queryRange },
+      selectedAccount: { ...page.selectedAccount },
+      ...(page.providerPageSize !== undefined
+        ? { providerPageSize: page.providerPageSize }
+        : {}),
+      ...(page.providerTotalCount !== undefined
+        ? { providerTotalCount: page.providerTotalCount }
+        : {}),
+      rows: page.rows.map((row) => ({
+        rowOrdinal: row.rowOrdinal,
+        cells: [...row.cells] as FubonDepositStatementRowEvidence["cells"],
+        ...(row.sourceOccurrenceId
+          ? { sourceOccurrenceId: row.sourceOccurrenceId }
+          : {}),
+      })),
+      zeroObservation: page.zeroObservation,
+    })),
+    zeroObservation: statement.pages.every(
+      (page) => page.zeroObservation === "empty-page",
+    )
+      ? "empty-range"
+      : "non-empty-range",
+    zeroResultAuthority: statement.pages.every(
+      (page) => page.zeroObservation === "empty-page",
+    )
+      ? statement.pages.every((page) =>
+          page.responseMetadata?.statusFieldNames.includes(
+            "provider-no-data-message",
+          ),
+        )
+        ? "provider-explicit-no-data"
+        : "unproven"
+      : "unproven",
+    providerRouteEvidence: {
+      endpointPath: FUBON_DOMESTIC_DEPOSIT_PROVIDER_ROUTE_PATH,
+      contract: FUBON_DOMESTIC_DEPOSIT_PROVIDER_ROUTE_CONTRACT,
+      currency: fubonDepositRouteCurrency({
+        account: statement.accountOption,
+        pages: statement.pages,
+        providerRouteEvidence: { balanceReconciliation },
+      }),
+      ...(balanceReconciliation ? { balanceReconciliation } : {}),
+    },
+    provenance: {
+      source: "fubon-ebank-domestic-deposit-form-postback",
+      responseBodyRetained: false,
+      semantics: "unresolved",
+    },
+  }));
+}
+
+function buildFubonHumanAttestedFinancialSemantics(
+  capture: FubonDomesticDepositValidatedEvidence,
+  identity: FubonDomesticDepositAccountIdentity,
+) {
+  return {
+    evidenceVersion: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_EVIDENCE_VERSION,
+    account: {
+      accountNo: identity.accountNo,
+      ...(capture.account.accountNumber
+        ? { accountNumber: capture.account.accountNumber }
+        : {}),
+      sourceConnectionKey: identity.sourceConnectionKey,
+      identityEpochKey: identity.identityEpochKey,
+      subjectDigest: identity.subjectDigest,
+      accountType: "depository" as const,
+      currency: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_CURRENCY,
+    },
+    authority: {
+      route: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      scope: "personal-owned-accounts" as const,
+      membershipEffectiveDate: null,
+    },
+    posting: {
+      status: "posted" as const,
+      origin: FUBON_DOMESTIC_DEPOSIT_POSTING_ORIGIN,
+      basis: FUBON_DOMESTIC_DEPOSIT_POSTING_BASIS,
+      ruleVersion: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+    },
+    direction: {
+      outflowCellIndex: 3 as const,
+      inflowCellIndex: 4 as const,
+      ruleVersion: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+    },
+    effectiveTime: {
+      basis: FUBON_DOMESTIC_DEPOSIT_EFFECTIVE_TIME_BASIS,
+      timeZone: FUBON_DOMESTIC_DEPOSIT_TIME_ZONE,
+      ruleVersion: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+    },
+    cancellation: {
+      rule: "explicit-none-only" as const,
+      ruleVersion: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+    },
+    completeness: {
+      basis: FUBON_DOMESTIC_DEPOSIT_COMPLETENESS_BASIS,
+      ruleVersion: FUBON_DOMESTIC_DEPOSIT_FINANCIAL_AUTHORITY,
+      absenceAuthority: FUBON_DOMESTIC_DEPOSIT_ABSENCE_AUTHORITY,
+    },
+    occurrence: {
+      ruleVersion: FUBON_DOMESTIC_DEPOSIT_OCCURRENCE_RULE_VERSION,
+      providerGuaranteed: false as const,
+    },
+  };
+}
+
+let lastTimestamp = 0;
+
+const depositHeaders = [
+  "帳務日期",
+  "交易時間",
+  "摘要",
+  "支出金額",
+  "存入金額",
+  "即時餘額",
+  "附註",
+];
+
+function digitsOnly(value: string): string {
+  return value.replace(/\D/g, "");
+}
+
+function maskAccount(account: string): string {
+  const accountPart = (account.split(/[（(]/)[0] ?? account).trim();
+  const existingMask = accountPart.match(/^\*+(\d{4})$/);
+  if (existingMask) return accountPart;
+  const digits = digitsOnly(accountPart);
+  if (digits.length <= 4) return "****";
+  return `${"*".repeat(Math.max(4, digits.length - 4))}${digits.slice(-4)}`;
+}
+
+function safeAccountKeyFallback(value: string): string {
+  return value.replace(/[^A-Za-z0-9._-]/g, "_");
+}
+
+export type FubonDepositPaginationSignal = {
+  nextPage: string | null;
+  pageFieldName: string | null;
+  terminal: boolean;
+  evidence: "next-page" | "terminal-no-next" | null;
+  /** No traversable next page was parsed, but provider pagination was ambiguous. */
+  paginationAmbiguous?: true;
+  paginationAmbiguityReason?: FubonDepositPaginationAmbiguityReason;
+  providerPageSize?: number;
+};
+
+function fubonHtmlAttribute(openingTag: string, name: string): string {
+  const match = [
+    ...openingTag.matchAll(
+      /\s([A-Za-z_:][-A-Za-z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/gu,
+    ),
+  ].find((entry) => entry[1]?.toLowerCase() === name.toLowerCase());
+  return match?.[2] ?? match?.[3] ?? match?.[4] ?? "";
+}
+
+function fubonHasHtmlBooleanAttribute(openingTag: string, name: string): boolean {
+  return [
+    ...openingTag.matchAll(
+      /\s([A-Za-z_:][-A-Za-z0-9_:.]*)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?/gu,
+    ),
+  ].some((entry) => entry[1]?.toLowerCase() === name.toLowerCase());
+}
+
+function fubonHasHtmlClassToken(openingTag: string, token: string): boolean {
+  return fubonHtmlAttribute(openingTag, "class")
+    .split(/\s+/u)
+    .some((value) => value.toLowerCase() === token.toLowerCase());
+}
+
+function fubonHasHtmlClassOrIdToken(openingTag: string, token: string): boolean {
+  return [
+    fubonHtmlAttribute(openingTag, "class"),
+    fubonHtmlAttribute(openingTag, "id"),
+  ]
+    .flatMap((value) => value.split(/\s+/u))
+    .some((value) => value.toLowerCase() === token.toLowerCase());
+}
+
+function fubonStripHtml(value: string): string {
+  return collapseSourceWhitespace(value.replace(/<[^>]*>/gu, " "));
+}
+
+function fubonExtractBalancedHtmlElement(
+  html: string,
+  openingStart: number,
+  openingTag: string,
+): string {
+  const tagName = openingTag.match(/^<([a-z][\w:-]*)\b/iu)?.[1];
+  if (!tagName || /\/>$/u.test(openingTag)) return openingTag;
+  const tokens = [
+    ...html
+      .slice(openingStart)
+      .matchAll(new RegExp(`<\\/?${tagName}\\b[^>]*>`, "giu")),
+  ];
+  let depth = 0;
+  for (const token of tokens) {
+    const value = token[0];
+    if (/^<\//u.test(value)) {
+      depth -= 1;
+      if (depth === 0) {
+        const end = (token.index ?? 0) + value.length;
+        return html.slice(openingStart, openingStart + end);
+      }
+    } else if (!/\/>$/u.test(value)) {
+      depth += 1;
+    }
+  }
+  return html.slice(openingStart);
+}
+
+function fubonHtmlAncestorOpenings(
+  markup: string,
+  offset: number,
+): string[] {
+  const voidElements = new Set([
+    "area",
+    "base",
+    "br",
+    "col",
+    "embed",
+    "hr",
+    "img",
+    "input",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr",
+  ]);
+  const stack: Array<{ tagName: string; opening: string }> = [];
+  for (const token of markup.slice(0, offset).matchAll(
+    /<\/?([a-z][\w:-]*)\b[^>]*>/giu,
+  )) {
+    const value = token[0] ?? "";
+    const tagName = token[1]?.toLowerCase();
+    if (!tagName) continue;
+    if (/^<\//u.test(value)) {
+      const index = stack.map((entry) => entry.tagName).lastIndexOf(tagName);
+      if (index >= 0) stack.splice(index, 1);
+    } else if (!voidElements.has(tagName) && !/\/\s*>$/u.test(value)) {
+      stack.push({ tagName, opening: value });
+    }
+  }
+  return stack.map((entry) => entry.opening);
+}
+
+type FubonDepositPaginationContext = {
+  markup: string;
+  providerResultTable: boolean;
+  currentPageFieldCount: number;
+  currentPage: number | null;
+  currentPageFieldNames: string[];
+  providerPageSize: number | null;
+  pageSizeControlPresent: boolean;
+  providerPager: boolean;
+  controls: Array<{
+    tagName: string;
+    opening: string;
+    text: string;
+    onclick: string;
+    ancestorOpenings: string[];
+  }>;
+};
+
+function fubonPaginationFieldNames(openingTag: string): string[] {
+  return [
+    fubonHtmlAttribute(openingTag, "id"),
+    fubonHtmlAttribute(openingTag, "name"),
+  ].filter(Boolean);
+}
+
+function isFubonDepositCurrentPageField(name: string): boolean {
+  return /(?:^|:|_)dataGridCurrentPage$/iu.test(name);
+}
+
+function isFubonDepositPageSizeField(name: string): boolean {
+  return /(?:^|:|_)(?:dataGridCurrentPageSize|currentPageSize|pageSize)$/iu.test(
+    name,
+  );
+}
+
+function fubonDepositCurrentPageFieldBelongsToResult(
+  name: string,
+  tableId: string,
+  providerResultTable: boolean,
+): boolean {
+  if (!isFubonDepositCurrentPageField(name)) return false;
+  const normalizedName = name.toLowerCase();
+  const normalizedTableId = tableId.toLowerCase();
+  const fieldPrefix = normalizedName.replace(
+    /(?:^|:|_)datagridcurrentpage$/iu,
+    "",
+  );
+  const tablePrefixes = [
+    normalizedTableId,
+    normalizedTableId.replace(/_datagrid_datagridbody$/iu, "_datagrid"),
+    normalizedTableId.replace(/_datagridbody$/iu, "_datagrid"),
+  ].filter(Boolean);
+  if (tablePrefixes.some((prefix) => fieldPrefix === prefix)) return true;
+  if (
+    providerResultTable &&
+    /(?:^|[:_-])resultgrid(?:$|[:_-])/iu.test(name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function fubonDepositPageSizeFieldBelongsToResult(
+  name: string,
+  tableId: string,
+  providerResultTable: boolean,
+): boolean {
+  if (!isFubonDepositPageSizeField(name)) return false;
+  const normalizedName = name.toLowerCase();
+  const normalizedTableId = tableId.toLowerCase();
+  const fieldPrefix = normalizedName.replace(
+    /(?:^|:|_)(?:datagridcurrentpagesize|currentpagesize|pagesize)$/iu,
+    "",
+  );
+  const tablePrefixes = [
+    normalizedTableId,
+    normalizedTableId.replace(/_datagrid_datagridbody$/iu, "_datagrid"),
+    normalizedTableId.replace(/_datagridbody$/iu, "_datagrid"),
+  ].filter(Boolean);
+  if (tablePrefixes.some((prefix) => fieldPrefix === prefix)) return true;
+  if (
+    providerResultTable &&
+    /(?:^|[:_-])resultgrid(?:$|[:_-])/iu.test(name)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function fubonPaginationControls(markup: string): Array<{
+  tagName: string;
+  markup: string;
+  ancestorOpenings: string[];
+}> {
+  return [
+    ...markup.matchAll(
+      /<((?:a|button|select))\b[^>]*>[\s\S]*?<\/\1>|<(input)\b[^>]*>/giu,
+    ),
+  ].map((match) => ({
+    tagName: (match[1] ?? match[2] ?? "").toLowerCase(),
+    markup: match[0],
+    ancestorOpenings: fubonHtmlAncestorOpenings(markup, match.index ?? 0),
+  }));
+}
+
+function fubonPaginationControlOpening(markup: string): string {
+  return (
+    markup.match(/^<(?:input|select|button|a)\b[^>]*>/iu)?.[0] ?? ""
+  );
+}
+
+function fubonPaginationControlValue(
+  markup: string,
+  opening: string,
+): string {
+  const directValue = fubonHtmlAttribute(opening, "value");
+  if (directValue) return directValue;
+  const selectedOption = [
+    ...markup.matchAll(/<option\b[^>]*>/giu),
+  ].find((option) => fubonHasHtmlBooleanAttribute(option[0], "selected"));
+  return selectedOption
+    ? fubonHtmlAttribute(selectedOption[0], "value")
+    : "";
+}
+
+function fubonGridMarkerValues(opening: string): string[] {
+  return [
+    fubonHtmlAttribute(opening, "id"),
+    fubonHtmlAttribute(opening, "class"),
+  ].filter(Boolean);
+}
+
+function fubonHasResultGridNamespace(value: string): boolean {
+  return /(?:^|[^a-z0-9])resultgrid(?:[^a-z0-9]|$)/iu.test(value);
+}
+
+function fubonHasNonResultGridMarker(opening: string): boolean {
+  return fubonGridMarkerValues(opening).some(
+    (value) =>
+      /(?:grid|table|list|pager)/iu.test(value) &&
+      !fubonHasResultGridNamespace(value),
+  );
+}
+
+function fubonControlBelongsToResultGrid(
+  control: FubonDepositPaginationContext["controls"][number],
+  currentPageFieldNames: readonly string[] = [],
+): boolean {
+  const scopeOpenings = [control.opening, ...control.ancestorOpenings];
+  const scopeText = [control.onclick, ...scopeOpenings].join(" ");
+  if (fubonHasResultGridNamespace(scopeText)) return true;
+  const mentionedPaginationFields = [
+    ...fubonPaginationFieldNames(control.opening),
+    ...[...control.onclick.matchAll(/["']([^"']+)["']/gu)].map(
+      (match) => match[1] ?? "",
+    ),
+  ].filter(
+    (name) =>
+      isFubonDepositCurrentPageField(name) ||
+      isFubonDepositPageSizeField(name),
+  );
+  if (mentionedPaginationFields.length > 0)
+    return mentionedPaginationFields.some(
+      (name) =>
+        currentPageFieldNames.includes(name) ||
+        /(?:^|[:_-])resultgrid(?:$|[:_-])/iu.test(name),
+    );
+  const onclickWithoutPaginationHelper = control.onclick
+    .replace(/setDataGridCurrentPage/giu, "")
+    .replace(/dataGridCurrentPage(?:Size)?/giu, "");
+  if (
+    /\b[a-z0-9_-]*grid[a-z0-9_-]*\b/iu.test(onclickWithoutPaginationHelper)
+  )
+    return false;
+  if (scopeOpenings.some(fubonHasNonResultGridMarker)) return false;
+  return true;
+}
+
+function fubonPagerBelongsToResultGrid(
+  opening: string,
+  ancestorOpenings: string[],
+): boolean {
+  const scopeOpenings = [opening, ...ancestorOpenings];
+  if (
+    scopeOpenings.some((candidate) =>
+      fubonHasResultGridNamespace(
+        fubonGridMarkerValues(candidate).join(" "),
+      ),
+    )
+  )
+    return true;
+  if (scopeOpenings.some(fubonHasNonResultGridMarker)) return false;
+  return true;
+}
+
+function fubonPositivePageNumber(value: string): number | null {
+  if (!/^\d+$/u.test(value)) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
+function fubonDepositPaginationContext(
+  html: string,
+): FubonDepositPaginationContext | null {
+  const expectedHeaders = depositHeaders.map((header) =>
+    header.replace(/\s+/gu, ""),
+  );
+  for (const match of html.matchAll(/<table\b[^>]*>/giu)) {
+    const opening = match[0];
+    const table = fubonExtractBalancedHtmlElement(
+      html,
+      match.index ?? 0,
+      opening,
+    );
+    const rows = [
+      ...table.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/giu),
+    ];
+    const headerRowIndex = rows.findIndex((row) => {
+      const headers = [
+        ...(row[1] ?? "").matchAll(
+          /<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/giu,
+        ),
+      ].map((cell) => fubonStripHtml(cell[1] ?? "").replace(/\s+/gu, ""));
+      return (
+        headers.length >= expectedHeaders.length &&
+        expectedHeaders.every((header, index) =>
+          (headers[index] ?? "").includes(header),
+        )
+      );
+    });
+    if (headerRowIndex < 0) continue;
+
+    const tableId = fubonHtmlAttribute(opening, "id");
+    const tableStart = match.index ?? 0;
+    const tableEnd = tableStart + table.length;
+    let formOpening: string | undefined;
+    let formMarkup: string | undefined;
+    for (const formMatch of html.matchAll(/<form\b[^>]*>/giu)) {
+      const candidateStart = formMatch.index ?? 0;
+      if (candidateStart > tableStart) break;
+      const candidateOpening = formMatch[0];
+      const candidateMarkup = fubonExtractBalancedHtmlElement(
+        html,
+        candidateStart,
+        candidateOpening,
+      );
+      const candidateEnd = candidateStart + candidateMarkup.length;
+      if (tableStart >= candidateStart && tableEnd <= candidateEnd) {
+        formOpening = candidateOpening;
+        formMarkup = candidateMarkup;
+      }
+    }
+    const markup = formMarkup ?? table;
+    const providerResultTable =
+      fubonHasHtmlClassToken(opening, "queryResult") ||
+      fubonHasHtmlClassOrIdToken(opening, "resultGrid") ||
+      /(?:^|[:_-])(?:dataGridBody|resultGrid)(?:$|[:_-])/iu.test(tableId) ||
+      fubonHtmlAttribute(formOpening ?? "", "id").toLowerCase() === "form1";
+    const controlsInMarkup = fubonPaginationControls(markup);
+    const allControls = fubonPaginationControls(html);
+    const controlNameSet = new Set(
+      controlsInMarkup.flatMap((control) => {
+        const opening = fubonPaginationControlOpening(control.markup);
+        return fubonPaginationFieldNames(opening);
+      }),
+    );
+    const currentPageFieldEntries = allControls.flatMap((control) => {
+      const opening = fubonPaginationControlOpening(control.markup);
+      return fubonPaginationFieldNames(opening)
+        .filter((name) => {
+          if (!isFubonDepositCurrentPageField(name)) return false;
+          if (controlNameSet.has(name) && !tableId) return true;
+          return fubonDepositCurrentPageFieldBelongsToResult(
+            name,
+            tableId,
+            providerResultTable,
+          );
+        })
+        .map((name) => ({
+          name,
+          value: fubonPaginationControlValue(control.markup, opening),
+        }));
+    });
+    const currentPageFieldNames = [
+      ...new Set(currentPageFieldEntries.map((entry) => entry.name)),
+    ];
+    const currentPageValues = [
+      ...new Set(
+        currentPageFieldEntries
+          .map((entry) => fubonPositivePageNumber(entry.value))
+          .filter((value): value is number => value !== null),
+      ),
+    ];
+    const currentPage = currentPageValues.length === 1
+      ? currentPageValues[0]!
+      : null;
+    const currentPageFieldCount = currentPageFieldNames.length;
+    const pageSizeFieldEntries = allControls.flatMap((control) => {
+      const controlOpening = fubonPaginationControlOpening(control.markup);
+      return fubonPaginationFieldNames(controlOpening)
+        .filter((name) =>
+          fubonDepositPageSizeFieldBelongsToResult(
+            name,
+            tableId,
+            providerResultTable,
+          ),
+        )
+        .map((name) => ({
+          name,
+          value: fubonPaginationControlValue(control.markup, controlOpening),
+        }));
+    });
+    const pageSizeValues = [
+      ...new Set(
+        pageSizeFieldEntries
+          .map((entry) => fubonPositivePageNumber(entry.value))
+          .filter((value): value is number => value !== null),
+      ),
+    ];
+    const providerPageSize = pageSizeValues.length === 1
+      ? pageSizeValues[0]!
+      : null;
+    const providerPager = [
+      ...markup.matchAll(/<([a-z][\w:-]*)\b[^>]*>/giu),
+    ].some((candidate) => {
+      const tagName = candidate[1]?.toLowerCase();
+      return (
+        tagName !== undefined &&
+        /^(?:div|span|nav|ul|ol)$/u.test(tagName) &&
+        (fubonHasHtmlClassOrIdToken(candidate[0], "pager") ||
+          fubonHasHtmlClassOrIdToken(candidate[0], "pagination")) &&
+        fubonPagerBelongsToResultGrid(
+          candidate[0],
+          fubonHtmlAncestorOpenings(markup, candidate.index ?? 0),
+        )
+      );
+    });
+    const controls = controlsInMarkup.map((control) => {
+      const markupValue = control.markup;
+      const controlOpening =
+        markupValue.match(/^<(?:input|select|button|a)\b[^>]*>/iu)?.[0] ?? "";
+      const label = [
+        fubonStripHtml(markupValue),
+        fubonHtmlAttribute(controlOpening, "value"),
+        fubonHtmlAttribute(controlOpening, "aria-label"),
+        fubonHtmlAttribute(controlOpening, "title"),
+      ]
+        .map(collapseSourceWhitespace)
+        .find(Boolean) ?? "";
+      return {
+        tagName: control.tagName,
+        opening: controlOpening,
+        text: label,
+        onclick: fubonHtmlAttribute(controlOpening, "onclick"),
+        ancestorOpenings: control.ancestorOpenings,
+      };
+    });
+    return {
+      markup,
+      providerResultTable,
+      currentPageFieldCount,
+      currentPage,
+      currentPageFieldNames,
+      providerPageSize,
+      pageSizeControlPresent: pageSizeFieldEntries.length > 0,
+      providerPager,
+      controls,
+    };
+  }
+  return null;
+}
+
+type FubonDepositPaginationAction = {
+  targetPage: number;
+  pageFieldName: string;
+};
+
+function fubonParsePaginationAction(
+  control: FubonDepositPaginationContext["controls"][number],
+): FubonDepositPaginationAction | null {
+  if (!/setDataGridCurrentPage/iu.test(control.onclick)) return null;
+  const match = control.onclick.match(
+    /setDataGridCurrentPage\s*\(\s*[^,]+,\s*(\d+)\s*,\s*["']([^"']+)["']\s*\)/iu,
+  );
+  const targetPage = fubonPositivePageNumber(match?.[1] ?? "");
+  const pageFieldName = collapseSourceWhitespace(match?.[2]);
+  if (
+    targetPage === null ||
+    !isFubonDepositCurrentPageField(pageFieldName)
+  )
+    return null;
+  return { targetPage, pageFieldName };
+}
+
+function fubonIsInteractivePaginationControl(
+  control: FubonDepositPaginationContext["controls"][number],
+): boolean {
+  return control.tagName === "a" || control.tagName === "button";
+}
+
+function fubonIsDisabledPaginationControl(
+  control: FubonDepositPaginationContext["controls"][number],
+): boolean {
+  return (
+    fubonHasHtmlBooleanAttribute(control.opening, "disabled") ||
+    fubonHtmlAttribute(control.opening, "aria-disabled").toLowerCase() ===
+      "true" ||
+    fubonHasHtmlClassToken(control.opening, "disabled")
+  );
+}
+
+function fubonIsPaginationLabel(text: string): boolean {
+  return (
+    /^(?:下一頁|下頁|上一頁|上頁|第一頁|最後一頁|末頁)$/u.test(text) ||
+    /^(?:第\s*)?\d+(?:\s*頁)?$/iu.test(text) ||
+    /^page\s*\d+$/iu.test(text)
+  );
+}
+
+/**
+ * Derive a provider pagination signal from the result form. A full terminal
+ * page is trusted only for the known Fubon result-table shape with either a
+ * current-page proof or an exact page-size proof and no active or ambiguous
+ * forward control. Missing controls in an unrecognized result remain
+ * ambiguous and fail closed.
+ */
+export function parseFubonDepositPaginationSignal(
+  html: string,
+  rowCount: number,
+): FubonDepositPaginationSignal {
+  const context = fubonDepositPaginationContext(html);
+  const ambiguousTerminalSignal = (
+    reason: FubonDepositPaginationAmbiguityReason,
+    providerPageSize?: number,
+  ): FubonDepositPaginationSignal => ({
+    nextPage: null,
+    pageFieldName: null,
+    // `terminal` describes the retained response sequence: no traversable
+    // next page was parsed. Provider completeness is a separate claim and is
+    // deliberately withheld when the pager is ambiguous.
+    terminal: true,
+    evidence: null,
+    paginationAmbiguous: true,
+    paginationAmbiguityReason: reason,
+    ...(providerPageSize !== undefined ? { providerPageSize } : {}),
+  });
+  if (!context) return ambiguousTerminalSignal("result-context-missing");
+  const actionBelongsToResult = (action: FubonDepositPaginationAction) =>
+    context.currentPageFieldNames.length === 0
+      ? /(?:^|[:_-])resultGrid(?:$|[:_-])/iu.test(action.pageFieldName)
+      : context.currentPageFieldNames.includes(action.pageFieldName);
+  const isResultAttributableControl = (
+    control: FubonDepositPaginationContext["controls"][number],
+  ): boolean => {
+    const action = fubonParsePaginationAction(control);
+    if (action !== null) return actionBelongsToResult(action);
+    return fubonControlBelongsToResultGrid(control);
+  };
+  const paginationControls = context.controls.filter(
+    (control) =>
+      fubonIsInteractivePaginationControl(control) &&
+      isResultAttributableControl(control),
+  );
+  const nextControls = paginationControls.filter((control) =>
+    /^(?:下一頁|下頁)$/u.test(control.text),
+  );
+  const parsedActions = context.controls
+    .filter((control) => /setDataGridCurrentPage/iu.test(control.onclick))
+    .map((control) => ({
+      control,
+      action: fubonParsePaginationAction(control),
+    }))
+    .filter(({ control, action }) =>
+      action !== null
+        ? actionBelongsToResult(action)
+        : fubonControlBelongsToResultGrid(control),
+    );
+  const malformedActions = parsedActions.some(
+    ({ action }) => action === null,
+  );
+  const recognizedActions = parsedActions.flatMap(({ control, action }) =>
+    action !== null &&
+    !fubonIsDisabledPaginationControl(control)
+      ? [{ control, action }]
+      : [],
+  );
+  const isDisabledNext = fubonIsDisabledPaginationControl;
+  const activeNextControls = nextControls.filter(
+    (control) => !isDisabledNext(control),
+  );
+  const activeNextActions = recognizedActions.filter(
+    ({ control }) =>
+      activeNextControls.includes(control) &&
+      /^(?:下一頁|下頁)$/u.test(control.text),
+  );
+  const hasAmbiguousPaginationControl = paginationControls.some((control) => {
+    if (!fubonIsPaginationLabel(control.text)) return false;
+    if (fubonIsDisabledPaginationControl(control)) return false;
+    const action = fubonParsePaginationAction(control);
+    return action === null;
+  });
+  const currentPage = context.currentPage;
+  const nextAction =
+    currentPage !== null
+      ? recognizedActions.find(
+          ({ action }) => action.targetPage === currentPage + 1,
+        )
+      : activeNextActions[0];
+  const hasUntraversableForwardTarget =
+    currentPage !== null &&
+    recognizedActions.some(({ action }) => action.targetPage > currentPage) &&
+    nextAction === undefined;
+  if (
+    malformedActions ||
+    hasAmbiguousPaginationControl ||
+    hasUntraversableForwardTarget
+  ) {
+    const reason: FubonDepositPaginationAmbiguityReason = malformedActions
+      ? "malformed-result-action"
+      : hasUntraversableForwardTarget
+        ? "forward-target-untraversable"
+        : "forward-control-unrecognized";
+    return ambiguousTerminalSignal(
+      reason,
+      context.providerPageSize ?? undefined,
+    );
+  }
+  if (nextAction) {
+    if (
+      currentPage !== null &&
+      nextAction.action.targetPage !== currentPage + 1
+    )
+      return ambiguousTerminalSignal(
+        "forward-target-untraversable",
+        context.providerPageSize ?? undefined,
+      );
+    if (
+      currentPage === null &&
+      (activeNextControls.length !== 1 || activeNextActions.length !== 1)
+    )
+      return ambiguousTerminalSignal(
+        "current-page-unresolved",
+        context.providerPageSize ?? undefined,
+      );
+    return {
+      nextPage: String(nextAction.action.targetPage),
+      pageFieldName: nextAction.action.pageFieldName,
+      terminal: false,
+      evidence: "next-page",
+      ...(context.providerPageSize !== null
+        ? { providerPageSize: context.providerPageSize }
+        : {}),
+    };
+  }
+  if (activeNextControls.length > 0) {
+    return ambiguousTerminalSignal(
+      "forward-control-unrecognized",
+      context.providerPageSize ?? undefined,
+    );
+  }
+  if (currentPage === null && recognizedActions.length > 0)
+    return ambiguousTerminalSignal(
+      "current-page-unresolved",
+      context.providerPageSize ?? undefined,
+    );
+  const hasDisabledNext =
+    nextControls.length > 0 && nextControls.every(isDisabledNext);
+  const hasOnlyCurrentOrPreviousTargets =
+    currentPage !== null &&
+    recognizedActions.length > 0 &&
+    recognizedActions.every(({ action }) => action.targetPage <= currentPage);
+  const explicitNoNext =
+    /data-(?:has-)?next(?:-page)?\s*=\s*["']?(?:false|0|none|empty)["']?/iu.test(
+      context.markup,
+    );
+  const exactFullTerminalPage =
+    context.providerResultTable &&
+    context.pageSizeControlPresent &&
+    context.providerPageSize !== null &&
+    context.providerPageSize === rowCount &&
+    context.currentPageFieldCount === 0 &&
+    nextControls.length === 0 &&
+    recognizedActions.length === 0 &&
+    !context.providerPager;
+  const terminalNoNext =
+    context.providerResultTable &&
+    context.currentPageFieldCount > 0 &&
+    currentPage !== null &&
+    rowCount > 0 &&
+    (hasDisabledNext ||
+      explicitNoNext ||
+      hasOnlyCurrentOrPreviousTargets ||
+      (nextControls.length === 0 && !context.providerPager));
+  if (
+    !exactFullTerminalPage &&
+    (!terminalNoNext ||
+      (context.providerPager &&
+        !explicitNoNext &&
+        !hasDisabledNext &&
+        !hasOnlyCurrentOrPreviousTargets))
+  )
+    return ambiguousTerminalSignal(
+      "terminal-proof-missing",
+      context.providerPageSize ?? undefined,
+    );
+  return {
+    nextPage: null,
+    pageFieldName: null,
+    terminal: true,
+    evidence: "terminal-no-next",
+    ...(context.providerPageSize !== null
+      ? { providerPageSize: context.providerPageSize }
+      : {}),
+  };
+}
+
+function nextTimestamp(): string {
+  const timestamp = Date.now();
+  lastTimestamp = Math.max(timestamp, lastTimestamp + 1);
+  return String(lastTimestamp);
+}
+
+/** One deposit query: Fubon's range option and the dates it posts with it, as YYYY/MM/DD. */
+export type FubonDepositQuery = Readonly<{
+  rangeCode: "180" | "180_365";
+  startDate: string;
+  endDate: string;
+}>;
+
+/**
+ * Fubon's queries for the deposit product's collection period: the window
+ * ending today posts the "180" option, the older one "180_365". The older
+ * window ends the day before the newer starts, so no day is queried twice.
+ */
+export function fubonDepositQueries(period: CollectionPeriod): readonly FubonDepositQuery[] {
+  if (period.windows.length > 2)
+    throw new Error("Fubon deposit collection period needs more ranges than Fubon offers.");
+  return period.windows.map((window) => ({
+    rangeCode: window.end === period.end ? "180" : "180_365",
+    startDate: window.start.replaceAll("-", "/"),
+    endDate: window.end.replaceAll("-", "/"),
+  }));
+}
+
+function depositDateRangeFields(query: FubonDepositQuery): Record<string, string> {
+  return {
+    "form1:rdoGroup3": query.rangeCode,
+    "form1:startDate": query.startDate,
+    "form1:endDate": query.endDate,
+    "resultGrid:dataGridCurrentPage": "1",
+  };
+}
+
+function branchNameFromAccount(account: string): string {
+  return collapseSourceWhitespace(account.match(/\(([^()]+)\)\s*$/)?.[1]);
+}
+
+function accountIdFor(account: string, fallback: string): string {
+  const accountPrefix = account.split(/[（(]/)[0] ?? account;
+  const fallbackPrefix = fallback.split(/[（(]/)[0] ?? fallback;
+  return (
+    digitsOnly(accountPrefix) ||
+    digitsOnly(fallbackPrefix) ||
+    safeAccountKeyFallback(fallback)
+  );
+}
+
+function depositRows(scope: BrowserScope): Locator {
+  return scope.locator("tr").filter({
+    has: scope.locator("a.btn_sel").filter({ hasText: "交易明細查詢" }),
+  });
+}
+
+async function countDepositRows(
+  site: FubonEbankSite,
+  scope: BrowserScope,
+): Promise<number> {
+  await site.frames.withSignal((signal) =>
+    scope
+      .locator("a.btn_sel")
+      .filter({ hasText: "交易明細查詢" })
+      .first()
+      .waitFor({
+        state: "attached",
+        timeout: 60_000,
+        signal,
+      }),
+  );
+  return await site.frames.race(depositRows(scope).count());
+}
+
+async function readMaskedAccountLabel(
+  site: FubonEbankSite,
+  row: Locator,
+): Promise<string> {
+  const raw = await site.frames.withSignal((signal) =>
+    row
+      .locator("td")
+      .first()
+      .innerText({ signal })
+      .catch(async () => await row.innerText({ signal })),
+  );
+  return maskAccount(raw);
+}
+
+function isFubonDepositAccountPlaceholder(
+  account: FubonDepositAccountOption,
+): boolean {
+  const value = collapseSourceWhitespace(account.value).toLowerCase();
+  const label = collapseSourceWhitespace(account.label).toLowerCase();
+  if (!value || !label) return true;
+  if (["none", "null", "undefined", "-1"].includes(value)) return true;
+  return /^(?:請|请选择)?選擇(?:帳戶|賬戶)?$/.test(label);
+}
+
+export async function readFubonDepositAccountOptions(
+  site: FubonEbankSite,
+): Promise<FubonDepositAccountOption[]> {
+  const { frames } = site;
+  const scope = await frames.scopeWith(depositAccountSelectSelector);
+  const options = scope.locator(`${depositAccountSelectSelector} option`);
+  const count = await frames.race(options.count());
+  const accounts: FubonDepositAccountOption[] = [];
+
+  for (let index = 0; index < count; index += 1) {
+    const option = options.nth(index);
+    const value = collapseSourceWhitespace(await frames.withSignal((signal) => option.getAttribute("value", { signal })));
+    const label = collapseSourceWhitespace(await frames.withSignal((signal) => option.textContent({ signal })));
+    if (value && label) accounts.push({ label, value });
+  }
+
+  const validAccounts = accounts.filter(
+    (account) => !isFubonDepositAccountPlaceholder(account),
+  );
+  if (validAccounts.length === 0) {
+    throw new StatementComponentAbsentError(
+      "No Fubon deposit account is available for this login.",
+    );
+  }
+
+  return validAccounts;
+}
+
+export async function selectDepositAccount(
+  site: FubonEbankSite,
+  account: FubonDepositAccountOption,
+): Promise<void> {
+  const scope = await site.frames.scopeWith(depositAccountSelectSelector);
+  await site.frames.race(
+    selectOptionWithoutPointer(
+      scope.locator(depositAccountSelectSelector),
+      account.value,
+    ),
+  );
+}
+
+function depositResultTable(scope: BrowserScope): Locator {
+  return scope
+    .locator("table")
+    .filter({ hasText: "帳務日期" })
+    .filter({ hasText: "交易時間" })
+    .filter({ hasText: "即時餘額" })
+    .first();
+}
+
+export async function openTransactionDetailForAccountIndex(
+  site: FubonEbankSite,
+  accountIndex: number,
+): Promise<string> {
+  const scope = await site.open(MY_DEPOSITS_ROUTE);
+
+  const rowCount = await countDepositRows(site, scope);
+  if (accountIndex >= rowCount) {
+    throw new Error(
+      `Deposit account index ${accountIndex} is out of range; only ${rowCount} account rows are visible.`,
+    );
+  }
+
+  const accountRow = depositRows(scope).nth(accountIndex);
+  const maskedAccount = await readMaskedAccountLabel(site, accountRow);
+  const fastFunctionLink = accountRow.locator(depositFastFunctionSelector);
+  if ((await fastFunctionLink.count()) > 0) {
+    try {
+      await site.activate(fastFunctionLink);
+    } catch (error) {
+      // Opening the row's quick menu is best effort; the 交易明細查詢 control below decides.
+      if (site.frames.signal.aborted) throw error;
+    }
+  }
+
+  const transactionDetails = accountRow
+    .locator("a.btn_sel")
+    .filter({ hasText: "交易明細查詢" });
+  await site.frames.withSignal((signal) =>
+    transactionDetails.waitFor({ state: "attached", timeout: 30_000, signal }),
+  );
+  await site.activate(transactionDetails);
+
+  return maskedAccount;
+}
+
+async function parseDepositStatementHtml(
+  page: Page,
+  html: string,
+  pageOrdinal = 0,
+  responseSequence = pageOrdinal + 1,
+): Promise<ParsedDepositStatementPage> {
+  const parsed = (await page.evaluate(
+    ({ html: sourceHtml, headers }) => {
+      const clean = (value: string | null | undefined) =>
+        (value ?? "")
+          .replace(/[\u00a0\u3000]/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+      const cellsFor = (row: Element) =>
+        Array.from(row.querySelectorAll("th,td")).map((cell) =>
+          clean(cell.textContent),
+        );
+      const doc = new DOMParser().parseFromString(sourceHtml, "text/html");
+      const tables = Array.from(doc.querySelectorAll("table"));
+      const tableRows = tables
+        .map((table) =>
+          Array.from(table.querySelectorAll("tr")).map((row) => cellsFor(row)),
+        )
+        .find((rows) =>
+          rows.some((row) =>
+            headers.every((header, index) =>
+              clean(row[index]).includes(header),
+            ),
+          ),
+        );
+      if (!tableRows) {
+        throw new Error("Deposit query response is missing the result table.");
+      }
+
+      const headerRowIndex = tableRows.findIndex((row) =>
+        headers.every((header, index) => clean(row[index]).includes(header)),
+      );
+      const rows = tableRows
+        .slice(headerRowIndex + 1)
+        .map((row) => headers.map((_, index) => clean(row[index])))
+        .filter((row) => /^\d{4}\/\d{2}\/\d{2}$/.test(row[0]));
+      const startDate = clean(
+        (doc.getElementById("form1:startDate") as HTMLInputElement | null)
+          ?.value,
+      );
+      const endDate = clean(
+        (doc.getElementById("form1:endDate") as HTMLInputElement | null)?.value,
+      );
+      const nextLink = Array.from(doc.querySelectorAll("a")).find(
+        (link) =>
+          clean(link.textContent) === "下一頁" &&
+          /setDataGridCurrentPage/.test(link.getAttribute("onclick") ?? ""),
+      );
+      const nextMatch = (nextLink?.getAttribute("onclick") ?? "").match(
+        /setDataGridCurrentPage\([^,]+,\s*(\d+),\s*['"]([^'"]+)['"]/,
+      );
+      const selectedAccountValue =
+        Array.from(
+          sourceHtml.matchAll(
+            /setupComboBox\("form1:comboAccount",\s*"[^"]*",\s*"([^"]+)"/g,
+          ),
+        )
+          .map((match) => clean(match[1]))
+          .filter(Boolean)
+          .at(-1) ?? "";
+      const accountItems = Array.from(
+        sourceHtml.matchAll(
+          /comboAccountItems\[\d+\]\s*=\s*new Array\("([^"]*)",\s*"([^"]*)"/g,
+        ),
+      ).map((match) => ({
+        label: clean(match[1]),
+        value: clean(match[2]),
+      }));
+      const selectedAccount = accountItems.find(
+        (item) => item.value === selectedAccountValue,
+      );
+      const account = selectedAccount?.label ?? "";
+      const accountId = clean(account.split(/[（(]/)[0]);
+      const branchName = clean(account.match(/[（(]([^()（）]+)[）)]/)?.[1]);
+
+      return {
+        account,
+        accountId,
+        branchName,
+        selectedAccountValue,
+        selectedAccountLabel: account,
+        nextPage: nextMatch?.[1] ?? null,
+        pageFieldName: nextMatch?.[2] ?? null,
+        queryPeriod: startDate && endDate ? `${startDate}~${endDate}` : "",
+        startDate,
+        endDate,
+        rows,
+      };
+    },
+    { html, headers: depositHeaders },
+  )) as ParsedDepositStatementPage;
+
+  const responseMetadata = inspectFubonDepositResponseMetadata(html);
+  const metadataPageSize = responseMetadata.pagination.find((entry) =>
+    /(?:pageSize|currentPageSize)/i.test(entry.name),
+  )?.value;
+  const providerTotalCount = responseMetadata.pagination.find((entry) =>
+    isFubonProviderTotalCountFieldName(entry.name),
+  )?.value;
+  const pagination = parseFubonDepositPaginationSignal(html, parsed.rows.length);
+  return {
+    ...parsed,
+    nextPage: pagination.nextPage,
+    pageFieldName: pagination.pageFieldName,
+    terminal: pagination.terminal,
+    ...(pagination.evidence !== null
+      ? { paginationEvidence: pagination.evidence }
+      : {}),
+    ...(pagination.paginationAmbiguous === true
+      ? { paginationAmbiguous: true as const }
+      : {}),
+    ...(pagination.paginationAmbiguityReason !== undefined
+      ? { paginationAmbiguityReason: pagination.paginationAmbiguityReason }
+      : {}),
+    responseMetadata,
+    bodyLength: Buffer.byteLength(html, "utf8"),
+    bodySha256: digestTelemetryValue(html),
+    pageOrdinal,
+    responseSequence,
+    evidenceRows: parsed.rows.map((cells, rowOrdinal) => ({
+      rowOrdinal,
+      cells: [...cells] as unknown as FubonDepositStatementRowEvidence["cells"],
+    })),
+    ...(metadataPageSize && metadataPageSize > 0
+      ? { providerPageSize: metadataPageSize }
+      : pagination.providerPageSize !== undefined
+        ? { providerPageSize: pagination.providerPageSize }
+        : {}),
+    ...(providerTotalCount !== null && providerTotalCount !== undefined
+      ? { providerTotalCount }
+      : {}),
+  };
+}
+
+/** Public parser seam used by de-identified workflow evidence checks. */
+export async function parseFubonDepositStatementHtml(
+  page: Page,
+  html: string,
+  pageOrdinal = 0,
+  responseSequence = pageOrdinal + 1,
+): Promise<FubonDepositStatementPageEvidence> {
+  const parsed = await parseDepositStatementHtml(
+    page,
+    html,
+    pageOrdinal,
+    responseSequence,
+  );
+  return {
+    pageOrdinal: parsed.pageOrdinal,
+    responseSequence: parsed.responseSequence,
+    terminal: parsed.terminal,
+    nextPage: parsed.nextPage,
+    pageFieldName: parsed.pageFieldName,
+    ...(parsed.paginationEvidence !== undefined
+      ? { paginationEvidence: parsed.paginationEvidence }
+      : {}),
+    ...(parsed.paginationAmbiguous === true
+      ? { paginationAmbiguous: true as const }
+      : {}),
+    ...(parsed.paginationAmbiguityReason !== undefined
+      ? { paginationAmbiguityReason: parsed.paginationAmbiguityReason }
+      : {}),
+    queryRange: { startDate: parsed.startDate, endDate: parsed.endDate },
+    selectedAccount: {
+      value: parsed.selectedAccountValue,
+      label: parsed.selectedAccountLabel,
+      branchName: parsed.branchName,
+    },
+    rows: parsed.evidenceRows,
+    ...(parsed.providerPageSize !== undefined
+      ? { providerPageSize: parsed.providerPageSize }
+      : {}),
+    ...(parsed.providerTotalCount !== undefined
+      ? { providerTotalCount: parsed.providerTotalCount }
+      : {}),
+    zeroObservation:
+      parsed.evidenceRows.length === 0 ? "empty-page" : "non-empty-page",
+  };
+}
+
+export async function fetchDepositStatement(
+  site: FubonEbankSite,
+  query: FubonDepositQuery,
+  accountOption: FubonDepositAccountOption,
+  reader: ProviderResponseReader,
+): Promise<FubonParsedDepositStatement> {
+  const { page } = site.frames;
+  const scope = await site.frames.scopeWith(depositSubmitSelector);
+  const dateRangeId = `input[id="form1:rdoDay${query.rangeCode}"]`;
+  await site.activate(scope.locator(dateRangeId));
+  await site.frames.pause(DATE_RANGE_HANDLER_PAUSE_MS);
+
+  const accept = async (reply: FubonPostbackReply) =>
+    (await reader.accept(FUBON_DEPOSIT_STATEMENT_RESPONSE, reply)).evidence.text;
+  const html = await accept(await site.postback(
+    scope.locator("form").first(),
+    "form1:doValidateAndSubmit",
+    depositDateRangeFields(query),
+  ));
+  const pages = [await parseDepositStatementHtml(page, html, 0, 1)];
+  await site.replaceDocument(scope, html);
+
+  let nextPage = pages[0].nextPage;
+  let pageFieldName = pages[0].pageFieldName;
+  const traversalRequests = new Set<string>();
+  while (nextPage && pageFieldName) {
+    const traversalKey = `${pageFieldName}\u0000${nextPage}`;
+    if (traversalRequests.has(traversalKey))
+      throw new Error("Fubon deposit pagination repeated a page request.");
+    traversalRequests.add(traversalKey);
+    if (pages.length >= 10_000)
+      throw new Error("Fubon deposit pagination exceeded the safe page limit.");
+    const nextHtml = await accept(await site.postback(
+      scope.locator("form").first(),
+      undefined,
+      { [pageFieldName]: nextPage },
+    ));
+    const nextParsed = await parseDepositStatementHtml(
+      page,
+      nextHtml,
+      pages.length,
+      pages.length + 1,
+    );
+    pages.push(nextParsed);
+    await site.replaceDocument(scope, nextHtml);
+    nextPage = nextParsed.nextPage;
+    pageFieldName = nextParsed.pageFieldName;
+  }
+
+  await site.frames.scopeWith(depositResultTable, "deposit statement result table");
+
+  return assembleFubonParsedDepositStatement(pages, accountOption);
+}
+
+function assembleFubonParsedDepositStatement(
+  pages: ParsedDepositStatementPage[],
+  accountOption: FubonDepositAccountOption,
+): FubonParsedDepositStatement {
+  const firstPage = pages[0];
+  if (!firstPage) {
+    throw new Error("Fubon deposit query returned no response page.");
+  }
+  const accountNumber =
+    deriveFubonDomesticDepositAccountNumberEvidence(accountOption);
+  return {
+    account: firstPage.account || accountOption.label,
+    accountId:
+      firstPage.accountId ||
+      accountIdFor(
+        firstPage.account || accountOption.label,
+        accountOption.label,
+      ),
+    queryPeriod: firstPage.queryPeriod,
+    branchName:
+      firstPage.branchName ||
+      branchNameFromAccount(firstPage.account || accountOption.label),
+    rows: pages.flatMap((statementPage) => statementPage.rows),
+    pages: pages.map((statementPage) => ({
+      ...statementPage,
+      queryRange: {
+        startDate: statementPage.startDate,
+        endDate: statementPage.endDate,
+      },
+      selectedAccount: {
+        value: statementPage.selectedAccountValue || accountOption.value,
+        label: statementPage.selectedAccountLabel || accountOption.label,
+        branchName:
+          statementPage.branchName ||
+          branchNameFromAccount(
+            statementPage.selectedAccountLabel || accountOption.label,
+          ),
+      },
+      rows: statementPage.evidenceRows,
+      zeroObservation:
+        statementPage.evidenceRows.length === 0
+          ? "empty-page"
+          : "non-empty-page",
+    })),
+    accountOption: {
+      value: accountOption.value,
+      label: accountOption.label,
+      branchName:
+        firstPage.branchName || branchNameFromAccount(accountOption.label),
+      ...(accountNumber ? { accountNumber } : {}),
+    },
+  };
+}
+
+function reconcileFubonDepositBalance(
+  account: FubonDepositAccountOption,
+  statements: readonly FubonParsedDepositStatement[],
+  snapshotRows: readonly FubonCurrentDepositBalanceRow[],
+): FubonDepositBalanceReconciliation | undefined {
+  const accountNumber = deriveFubonCompositeAccountNumberEvidence(account)?.value;
+  const accountRows = snapshotRows.filter((row) => row.accountNumber === accountNumber);
+  const twdRow = accountRows.find((row) => row.currency === "TWD");
+  const latestRow = fubonDepositLatestStatementRow(
+    statements.flatMap((statement) => statement.pages),
+  );
+  if (latestRow === null || twdRow === undefined) return undefined;
+  const decimal = ({ coefficient, scale }: FubonCurrentDepositBalanceRow["instantBalance"]) =>
+    ({ coefficient, scale });
+  return {
+    sourceField: "statement 即時餘額 vs current-balance instantBalance",
+    latestRow,
+    snapshotTwdBalance: decimal(twdRow.instantBalance),
+    snapshotOtherBalances: accountRows
+      .filter((row) => row.currency !== "TWD")
+      .map((row) => ({ currency: row.currency, balance: decimal(row.instantBalance) })),
+    snapshotObservedAt: twdRow.observedAt,
+  };
+}
+
+function fubonDepositSourceIdentity(input: FubonDepositProductInput) {
+  if (input.downloadFormat !== "EXCEL") {
+    throw new Error(
+      'fubon-statements normalized output currently supports downloadFormat="EXCEL" only.',
+    );
+  }
+  return requireSourceConnectionIdentity("fubon", "Fubon deposit", input);
+}
+
+export async function runFubonStatements(
+  page: Page,
+  input: FubonDepositProductInput,
+  context: FubonDepositProductContext,
+  product: ProductCollectionHandle,
+): Promise<ProductCollectionSummary> {
+  fubonDepositSourceIdentity(input);
+  const site = fubonEbankSite(page, context);
+  const snapshot = await readFubonDepositSourceSnapshot(site, context, product);
+  return stageFubonDeposit(snapshot, input, context, product, async () => {
+    await product.reportActivity("query");
+    return await readFubonCurrentDepositBalanceTable(site, product.reader);
+  });
+}
+
+/** The read half: every account's statements, read before anything is staged (ADR 0065). */
+export async function readFubonDepositSourceSnapshot(
+  site: FubonEbankSite,
+  context: Pick<FubonDepositProductContext, "signal" | "text">,
+  product: Pick<ProductCollectionHandle, "reportActivity" | "collectionPeriod" | "reader">,
+): Promise<FubonDepositSourceSnapshot> {
+  const queries = fubonDepositQueries(product.collectionPeriod());
+  await product.reportActivity("query");
+  await openTransactionDetailForAccountIndex(site, 0);
+  const accounts = await readFubonDepositAccountOptions(site);
+  const read: Array<FubonDepositSourceSnapshot["accounts"][number]> = [];
+  for (const account of accounts) {
+    context.signal.throwIfAborted();
+    await selectDepositAccount(site, account);
+    const statements: FubonParsedDepositStatement[] = [];
+    for (const query of queries) {
+      context.signal.throwIfAborted();
+      await product.reportActivity("query");
+      const statement = await fetchDepositStatement(site, query, account, product.reader);
+      context.text.assertIntact(JSON.stringify(statement));
+      statements.push(statement);
+    }
+    if (statements.length === 0) {
+      throw new Error(
+        "Fubon deposit evidence admission blocked: no query pages.",
+      );
+    }
+    read.push({ account, statements });
+  }
+  return { accounts: read };
+}
+
+export async function stageFubonDeposit(
+  snapshot: FubonDepositSourceSnapshot,
+  input: FubonDepositProductInput,
+  context: FubonDepositProductContext,
+  product: ProductCollectionHandle,
+  readCurrentBalances: FubonCurrentDepositBalanceRead,
+): Promise<ProductCollectionSummary> {
+  const { sourceConnectionScope, sourceConnectionKey } = fubonDepositSourceIdentity(input);
+  const stableSourceConnectionKey = sourceConnectionKey;
+  const stableSourceIdentity = {
+    sourceConnectionScope,
+    sourceConnectionKey: stableSourceConnectionKey,
+  } as const;
+  const admissions: DepositAdmission<ExistingFubonFinancialCapture>[] = [];
+  const statementExclusions: FubonStatementExclusion[] = [];
+  const ambiguousAccountNumbers = new Set<string>();
+  const continuityByAccountNumber = new Map<string, Promise<AccountIdentityContinuity>>();
+  const observedAt = taipeiInstant(context.now());
+  const continuityFor = (accountNumber: string, identityEpochKey: string) => {
+    const known = continuityByAccountNumber.get(accountNumber);
+    if (known) return known;
+    const continuity = context.accountIdentity.continuity({
+      integrationNamespace: "fubon",
+      sourceConnectionKey: stableSourceConnectionKey,
+      identityEpochKey,
+      stream: "domestic-deposit",
+      identifier: { kind: "depository-account", value: accountNumber },
+    });
+    continuityByAccountNumber.set(accountNumber, continuity);
+    return continuity;
+  };
+
+  {
+    let sourceCount = 0;
+    let rowCount = 0;
+
+    // Continuity is a ledger read, and a later account's continuity depends
+    // on an earlier account's admission, so this loop stays outside
+    // `product.validate` and wraps only the pure admissions (ADR 0106).
+    const admitAccount = async (
+      account: FubonDepositAccountOption,
+      statementEvidence: readonly FubonDepositStatementEvidence[],
+    ) => {
+      if (statementEvidence.some((capture) => capture.providerRouteEvidence?.currency === "unknown"))
+        statementExclusions.push({ reason: "account-currency-unproven" });
+
+      const admittedEvidence = await product.validate(() => statementEvidence.map((capture) => {
+        const admission = admitFubonDomesticDepositCaptureEvidence(capture);
+        if (admission.status === "admissible" && admission.capture) {
+          return admission.capture;
+        }
+        const sourceOnly = admitFubonDomesticDepositSourceOnlyEvidence(capture);
+        if (sourceOnly.status === "source-only" && sourceOnly.capture) {
+          return sourceOnly.capture;
+        }
+        throw new Error(
+          `Fubon deposit evidence admission blocked: ${admission.diagnostics.join(", ")}`,
+        );
+      }));
+      for (const [index, capture] of admittedEvidence.entries()) {
+        const accountDigest = digestEvidenceValue(account.value).slice(7, 19);
+        const sourceCaptureId = `fubon-source-${nextTimestamp()}-${accountDigest}-${index}`;
+        const sourceOnly = () => ({
+          product: "domestic-deposit",
+          sourceOnly: createFubonDomesticDepositSourceEvidence(capture, sourceCaptureId, stableSourceIdentity),
+        });
+        if (isSourceOnlyFubonDomesticDepositCaptureEvidence(capture)) {
+          admissions.push(await admitDeposit<ExistingFubonFinancialCapture>(product, sourceOnly));
+          continue;
+        }
+        const derivedIdentity = deriveFubonDomesticDepositAccountIdentity(
+          capture.account,
+          undefined,
+          stableSourceConnectionKey as `sha256:${string}`,
+        );
+        const accountNumber = capture.account.accountNumber?.value;
+        const continuity = accountNumber
+          ? await continuityFor(accountNumber, derivedIdentity.identityEpochKey)
+          : ({ status: "unseen" } as const);
+        if (continuity.status === "ambiguous" && accountNumber) {
+          if (!ambiguousAccountNumbers.has(accountNumber))
+            statementExclusions.push({ reason: "account-identity-ambiguous" });
+          ambiguousAccountNumbers.add(accountNumber);
+          admissions.push(await admitDeposit<ExistingFubonFinancialCapture>(product, sourceOnly));
+          continue;
+        }
+        const identity: FubonDomesticDepositAccountIdentity = continuity.status === "continued"
+          ? continueFubonDomesticDepositAccountIdentity(derivedIdentity, continuity.sourceAccountKey)
+          : derivedIdentity;
+        const financialCaptureId = `fubon-financial-${nextTimestamp()}-${accountDigest}-${index}`;
+        const admission = await admitDeposit<ExistingFubonFinancialCapture>(product, () => {
+          // Run the semantic classifier before the execution boundary. Malformed
+          // amount/time/row/balance data must fail visibly rather than being
+          // hidden as source-only.
+          const verdict = admitFubonDomesticDepositFinancialCapture({
+            capture,
+            captureId: financialCaptureId,
+            sourceCaptureId,
+            semantics: buildFubonHumanAttestedFinancialSemantics(capture, identity),
+            humanAttestation: FUBON_HUMAN_ATTESTED_V1_MANIFEST,
+            sourceConnectionScope,
+            sourceConnectionKey: stableSourceConnectionKey,
+            ...(continuity.status === "continued"
+              ? { continuedSourceAccountKey: continuity.sourceAccountKey }
+              : {}),
+          });
+          if (verdict.sourceOnly) return { ...verdict, product: "domestic-deposit" };
+          const financialCapture = verdict.capture;
+          const counterpartyEvidence = buildFubonLoanPaymentAccountEvidence(capture, financialCapture);
+          return {
+            product: "domestic-deposit",
+            capture: financialCapture,
+            balance: financialCapture,
+            relationCommands: () => [{
+              kind: PGLITE_CANONICAL_LOAN_RELATIONS_RESOLVE_COMMAND,
+              request: {
+                sourceConnectionKey: stableSourceConnectionKey,
+                integrationNamespace: "fubon",
+                observedAt: financialCapture.observedAt,
+                counterpartyEvidence,
+              },
+            }],
+          };
+        });
+        admissions.push(admission);
+        if (admission.sourceOnly !== undefined) continue;
+        if (accountNumber && continuity.status === "unseen")
+          continuityByAccountNumber.set(
+            accountNumber,
+            Promise.resolve({ status: "continued", sourceAccountKey: identity.accountNo }),
+          );
+      }
+    };
+
+    const deferred: Array<FubonDepositSourceSnapshot["accounts"][number]> = [];
+    for (const entry of snapshot.accounts) {
+      const { account, statements } = entry;
+      sourceCount += statements.length;
+      rowCount += statements.reduce((count, statement) => count + statement.rows.length, 0);
+      if (isUsdCodedCompositeOfOwnLabel(account)) {
+        deferred.push(entry);
+        continue;
+      }
+      await admitAccount(account, buildFubonDepositStatementEvidence(statements, observedAt));
+    }
+
+    // Read the point-in-time page once, before any USD-coded account is
+    // admitted, since its reconciliation needs the rows. The snapshot follows
+    // the statements, so a posting in between breaks a USD-coded account's
+    // reconciliation for this run only.
+    let currentRows: readonly FubonCurrentDepositBalanceRow[] = [];
+    if (admissions.some((admission) => admission.sourceOnly === undefined) || deferred.length > 0) {
+      currentRows = await readCurrentStateSnapshot(fubonCurrentBalanceSnapshot, {
+        acquire: readCurrentBalances,
+        product,
+      });
+    }
+
+    for (const { account, statements } of deferred) {
+      const reconciliation = reconcileFubonDepositBalance(
+        account,
+        statements,
+        currentRows,
+      );
+      await admitAccount(
+        account,
+        buildFubonDepositStatementEvidence(statements, observedAt, reconciliation),
+      );
+    }
+
+    // An account number that continues several admitted accounts was
+    // already excluded as account-identity-ambiguous (ADR 0049).
+    const balanceRows = currentRows
+      .filter((row) => row.currency === "TWD" && !ambiguousAccountNumbers.has(row.accountNumber));
+    const excludedRows = await stageCanonicalDeposits(product, admissions, { snapshot: fubonCurrentBalanceSnapshot, rows: balanceRows });
+    for (const _ of excludedRows)
+      await product.event("collection", "advanced", "deposit-current-balance-excluded-account-number-evidence-missing");
+    for (const exclusion of statementExclusions)
+      await product.event("collection", "advanced", `deposit-statement-excluded-${exclusion.reason}`);
+    return { sourceCaptureCount: sourceCount, rowCount };
+  }
+}
